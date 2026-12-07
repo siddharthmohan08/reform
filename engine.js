@@ -1,0 +1,733 @@
+/* reFORM engine: hand and wrist scan fitting, and a flat-printed, thermoformed wrist splint.
+   Units: mm, N, MPa, g.
+   Arm frame: origin on the arm axis at the wrist crease, +z toward the fingers, +x out of the palm (volar),
+   +y = z × x (toward the thumb on a right hand). Angles θ are measured from +x toward +y.
+   Flat frame: u runs around the arm (0 on the splint's centre line), v runs along it (0 at the wrist crease). */
+(function (root) {
+  'use strict';
+  const PI = Math.PI, TAU = PI * 2, DEG = PI / 180;
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const wrap = a => { a = (a + PI) % TAU; if (a < 0) a += TAU; return a - PI; };
+  const rng = seed => () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const norm = a => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+  /* Typical published properties. knock = reduction for layer lines, reheating and fatigue. formC = water temperature to soften. */
+  const MATERIALS = {
+    pla: { name: 'PLA', E: 3200, strength: 55, knock: 0.55, rho: 1.24e-3, formC: [70, 80], onSkin: true },
+    pcl: { name: 'PCL, low-temperature', E: 350, strength: 17, knock: 0.7, rho: 1.15e-3, formC: [60, 70], onSkin: true },
+    petg: { name: 'PETG', E: 2100, strength: 48, knock: 0.55, rho: 1.27e-3, formC: [85, 95], onSkin: false }
+  };
+  /* Wrist moment the splint must hold against, N·mm: the hand's weight plus what it grips, at the palm. */
+  const LOADS = { light: 1500, daily: 3000, heavy: 5000 };
+  const DEFAULTS = {
+    side: 'right', material: 'pla', activity: 'daily', fos: 2, gap: 1.5, swelling: 0,
+    forearm: 140, palm: 50, dorsal: 28, cover: 0.8, opening: 'dorsal', vent: 'organic', thumb: 'cutout',
+    tMin: 2.5, tMax: 4.5, rib: 3.2, bed: 256, maxBend: 2.5
+  };
+  const NT = 120, DZ = 2;
+
+  function parseOBJ(text) {
+    const p = [], f = [];
+    for (const raw of text.split('\n')) {
+      const l = raw.trim();
+      if (l.startsWith('v ')) { const a = l.split(/\s+/); p.push(+a[1], +a[2], +a[3]); }
+      else if (l.startsWith('f ')) {
+        const a = l.split(/\s+/).slice(1).map(s => { const n = parseInt(s, 10); return n < 0 ? p.length / 3 + n : n - 1; });
+        for (let i = 1; i < a.length - 1; i++) f.push(a[0], a[i], a[i + 1]);
+      }
+    }
+    return { pos: new Float32Array(p), idx: new Uint32Array(f) };
+  }
+  function parseSTL(buf) {
+    const dv = new DataView(buf), n = buf.byteLength > 84 ? dv.getUint32(80, true) : 0;
+    if (84 + n * 50 === buf.byteLength) {
+      const pos = new Float32Array(n * 9);
+      for (let i = 0, o = 84; i < n; i++, o += 50) for (let j = 0; j < 9; j++) pos[i * 9 + j] = dv.getFloat32(o + 12 + j * 4, true);
+      return { pos, idx: null };
+    }
+    const m = new TextDecoder().decode(buf).match(/vertex\s+\S+\s+\S+\s+\S+/g) || [];
+    const pos = new Float32Array(m.length * 3);
+    m.forEach((s, i) => { const a = s.trim().split(/\s+/); pos[i * 3] = +a[1]; pos[i * 3 + 1] = +a[2]; pos[i * 3 + 2] = +a[3]; });
+    return { pos, idx: null };
+  }
+  function parsePLY(buf) {
+    const bytes = new Uint8Array(buf), head = new TextDecoder().decode(bytes.subarray(0, Math.min(8192, bytes.length)));
+    const end = head.indexOf('end_header'); if (end < 0) throw new Error('This PLY file has no header.');
+    const start = head.indexOf('\n', end) + 1, lines = head.slice(0, end).split(/\r?\n/);
+    const fmt = (lines.find(l => l.startsWith('format')) || '').split(/\s+/)[1];
+    const SZ = { char: 1, uchar: 1, int8: 1, uint8: 1, short: 2, ushort: 2, int16: 2, uint16: 2, int: 4, uint: 4, int32: 4, uint32: 4, float: 4, float32: 4, double: 8, float64: 8 };
+    let nv = 0, nf = 0, cur = null; const vp = [], fp = [];
+    for (const l of lines) {
+      const a = l.trim().split(/\s+/);
+      if (a[0] === 'element') { cur = a[1]; if (cur === 'vertex') nv = +a[2]; if (cur === 'face') nf = +a[2]; }
+      if (a[0] === 'property') (cur === 'vertex' ? vp : cur === 'face' ? fp : []).push(a);
+    }
+    const ix = ['x', 'y', 'z'].map(n => vp.findIndex(a => a[a.length - 1] === n));
+    const pos = new Float32Array(nv * 3), f = [];
+    if (fmt === 'ascii') {
+      const t = new TextDecoder().decode(bytes.subarray(start)).split(/\r?\n/);
+      for (let i = 0; i < nv; i++) { const a = t[i].trim().split(/\s+/); for (let c = 0; c < 3; c++) pos[i * 3 + c] = +a[ix[c]]; }
+      for (let i = 0; i < nf; i++) { const a = t[nv + i].trim().split(/\s+/).map(Number); for (let j = 2; j < a[0]; j++) f.push(a[1], a[j], a[j + 1]); }
+    } else {
+      if (fmt !== 'binary_little_endian') throw new Error('Big-endian PLY files are not supported. Export OBJ or STL instead.');
+      const dv = new DataView(buf); let o = start;
+      const rd = (t, at) => { switch (t) { case 'float': case 'float32': return dv.getFloat32(at, true); case 'double': case 'float64': return dv.getFloat64(at, true); case 'uchar': case 'uint8': return dv.getUint8(at); case 'char': case 'int8': return dv.getInt8(at); case 'short': case 'int16': return dv.getInt16(at, true); case 'ushort': case 'uint16': return dv.getUint16(at, true); case 'uint': case 'uint32': return dv.getUint32(at, true); default: return dv.getInt32(at, true); } };
+      const off = []; let sz = 0; for (const a of vp) { off.push(sz); sz += SZ[a[1]]; }
+      for (let i = 0; i < nv; i++, o += sz) for (let c = 0; c < 3; c++) pos[i * 3 + c] = rd(vp[ix[c]][1], o + off[ix[c]]);
+      for (let i = 0; i < nf; i++) for (const a of fp) {
+        if (a[1] === 'list') { const n = rd(a[2], o); o += SZ[a[2]]; const v = []; for (let j = 0; j < n; j++, o += SZ[a[3]]) v.push(rd(a[3], o)); if (/vertex/.test(a[4])) for (let j = 2; j < n; j++) f.push(v[0], v[j - 1], v[j]); }
+        else o += SZ[a[1]];
+      }
+    }
+    return { pos, idx: f.length ? new Uint32Array(f) : null, pointCloud: !f.length };
+  }
+  function parseGLB(buf) {
+    const dv = new DataView(buf); if (dv.getUint32(0, true) !== 0x46546C67) throw new Error('This is not a binary glTF file.');
+    let o = 12, json = null, bin = 0;
+    while (o < buf.byteLength) { const len = dv.getUint32(o, true), type = dv.getUint32(o + 4, true); if (type === 0x4E4F534A) json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, o + 8, len))); else if (type === 0x004E4942) bin = o + 8; o += 8 + len; }
+    const acc = i => { const a = json.accessors[i], v = json.bufferViews[a.bufferView], at = bin + (v.byteOffset || 0) + (a.byteOffset || 0); return { a, v, at }; };
+    const P = [], F = [];
+    const mul = (a, b) => { const r = new Array(16).fill(0); for (let c = 0; c < 4; c++) for (let w = 0; w < 4; w++) for (let k = 0; k < 4; k++) r[c * 4 + w] += a[k * 4 + w] * b[c * 4 + k]; return r; };
+    const local = n => {
+      if (n.matrix) return n.matrix; const t = n.translation || [0, 0, 0], q = n.rotation || [0, 0, 0, 1], s = n.scale || [1, 1, 1], [x, y, z, w] = q;
+      return [(1 - 2 * (y * y + z * z)) * s[0], 2 * (x * y + z * w) * s[0], 2 * (x * z - y * w) * s[0], 0, 2 * (x * y - z * w) * s[1], (1 - 2 * (x * x + z * z)) * s[1], 2 * (y * z + x * w) * s[1], 0, 2 * (x * z + y * w) * s[2], 2 * (y * z - x * w) * s[2], (1 - 2 * (x * x + y * y)) * s[2], 0, t[0], t[1], t[2], 1];
+    };
+    const visit = (i, M) => {
+      const n = json.nodes[i], W = mul(M, local(n));
+      if (n.mesh != null) for (const pr of json.meshes[n.mesh].primitives) {
+        if (pr.attributes.POSITION == null) continue;
+        if (pr.extensions && pr.extensions.KHR_draco_mesh_compression) throw new Error('This GLB uses Draco compression. Export OBJ or STL instead.');
+        const { a, v, at } = acc(pr.attributes.POSITION), st = v.byteStride || 12, base = P.length / 3;
+        for (let k = 0; k < a.count; k++) { const x = dv.getFloat32(at + k * st, true), y = dv.getFloat32(at + k * st + 4, true), z = dv.getFloat32(at + k * st + 8, true); P.push(W[0] * x + W[4] * y + W[8] * z + W[12], W[1] * x + W[5] * y + W[9] * z + W[13], W[2] * x + W[6] * y + W[10] * z + W[14]); }
+        if (pr.indices != null) { const q = acc(pr.indices), sz = q.a.componentType === 5125 ? 4 : q.a.componentType === 5123 ? 2 : 1; for (let k = 0; k < q.a.count; k++) F.push(base + (sz === 4 ? dv.getUint32(q.at + k * 4, true) : sz === 2 ? dv.getUint16(q.at + k * 2, true) : dv.getUint8(q.at + k))); }
+        else for (let k = 0; k < a.count; k++) F.push(base + k);
+      }
+      (n.children || []).forEach(c => visit(c, W));
+    };
+    const scene = json.scenes[json.scene || 0], I = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    scene.nodes.forEach(n => visit(n, I));
+    return { pos: new Float32Array(P), idx: new Uint32Array(F) };
+  }
+  function parseScan(name, buf) {
+    const ext = name.toLowerCase().split('.').pop();
+    let m;
+    if (ext === 'obj') m = parseOBJ(new TextDecoder().decode(buf));
+    else if (ext === 'stl') m = parseSTL(buf);
+    else if (ext === 'ply') m = parsePLY(buf);
+    else if (ext === 'glb') m = parseGLB(buf);
+    else throw new Error('Use an OBJ, STL, PLY or GLB file.');
+    if (m.pos.length < 3000) throw new Error('This scan has too few points to fit a hand and wrist.');
+    return m;
+  }
+
+  /* ---------- fitting ---------- */
+  /* Squared-distance transform (Felzenszwalb), used for slicing masks and the flat pattern. */
+  function edt1(f, n, d, v, z) {
+    let k = 0; v[0] = 0; z[0] = -1e20; z[1] = 1e20;
+    for (let q = 1; q < n; q++) {
+      let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+      while (s <= z[k]) { k--; s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]); }
+      k++; v[k] = q; z[k] = s; z[k + 1] = 1e20;
+    }
+    k = 0; for (let q = 0; q < n; q++) { while (z[k + 1] < q) k++; d[q] = (q - v[k]) ** 2 + f[v[k]]; }
+  }
+  /* distance in mm from every cell to the nearest cell where m is true */
+  function edt(m, W, H, h) {
+    const INF = 1e20, g = new Float64Array(W * H), n = Math.max(W, H), f = new Float64Array(n), d = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
+    for (let i = 0; i < W * H; i++) g[i] = m[i] ? 0 : INF;
+    for (let x = 0; x < W; x++) { for (let y = 0; y < H; y++) f[y] = g[y * W + x]; edt1(f, H, d, v, z); for (let y = 0; y < H; y++) g[y * W + x] = d[y]; }
+    const out = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) f[x] = g[y * W + x]; edt1(f, W, d, v, z); for (let x = 0; x < W; x++) out[y * W + x] = Math.sqrt(d[x]) * h; }
+    return out;
+  }
+  const notM = m => { const o = new Uint8Array(m.length); for (let i = 0; i < m.length; i++) o[i] = m[i] ? 0 : 1; return o; };
+  const dilate = (m, r, W, H, h) => { const d = edt(m, W, H, h), o = new Uint8Array(m.length); for (let i = 0; i < m.length; i++) o[i] = d[i] <= r ? 1 : 0; return o; };
+  const erode = (m, r, W, H, h) => notM(dilate(notM(m), r, W, H, h));
+  const openM = (m, r, W, H, h) => dilate(erode(m, r, W, H, h), r, W, H, h);
+  const closeM = (m, r, W, H, h) => erode(dilate(m, r, W, H, h), r, W, H, h);
+
+  function principal(pts, n, mean) {
+    const C = [0, 0, 0, 0, 0, 0];
+    for (let i = 0; i < n; i++) { const x = pts[i * 3] - mean[0], y = pts[i * 3 + 1] - mean[1], z = pts[i * 3 + 2] - mean[2]; C[0] += x * x; C[1] += x * y; C[2] += x * z; C[3] += y * y; C[4] += y * z; C[5] += z * z; }
+    let v = [1, 0.3, 0.2]; for (let it = 0; it < 60; it++) v = norm([C[0] * v[0] + C[1] * v[1] + C[2] * v[2], C[1] * v[0] + C[3] * v[1] + C[4] * v[2], C[2] * v[0] + C[4] * v[1] + C[5] * v[2]]);
+    return v;
+  }
+  const basisFor = a => { const e1 = norm(cross(a, Math.abs(a[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0])); return [e1, cross(a, e1)]; };
+  const pct = (a, q) => { a.sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.floor(q * a.length))]; };
+
+  /* slices the points along the axis: per row, a centre and the radius of the outer surface in NT directions */
+  function sliceRows(pts, n, O, a, e1, e2) {
+    let amin = 1e9, amax = -1e9; const A = new Float64Array(n), P = new Float64Array(n * 2);
+    for (let i = 0; i < n; i++) { const p = [pts[i * 3] - O[0], pts[i * 3 + 1] - O[1], pts[i * 3 + 2] - O[2]]; A[i] = dot(p, a); P[i * 2] = dot(p, e1); P[i * 2 + 1] = dot(p, e2); if (A[i] < amin) amin = A[i]; if (A[i] > amax) amax = A[i]; }
+    const nr = Math.max(2, Math.ceil((amax - amin) / DZ)), row = i => Math.min(nr - 1, Math.floor((A[i] - amin) / DZ));
+    const c = new Float64Array(nr * 2), cnt = new Float64Array(nr);
+    for (let i = 0; i < n; i++) { const k = row(i); c[k * 2] += P[i * 2]; c[k * 2 + 1] += P[i * 2 + 1]; cnt[k]++; }
+    for (let k = 0; k < nr; k++) if (cnt[k]) { c[k * 2] /= cnt[k]; c[k * 2 + 1] /= cnt[k]; }
+    const rad = new Float64Array(nr * NT), inner = new Float64Array(nr * NT), ok = new Uint8Array(nr);
+    for (let pass = 0; pass < 2; pass++) {
+      const bins = Array.from({ length: nr * NT }, () => []), wdt = clamp(Math.ceil(3 * NT * nr / n) - 1, 0, 3); /* sparse scans share points with neighbouring rows */
+      for (let i = 0; i < n; i++) { const k0 = row(i); for (let k = Math.max(0, k0 - wdt); k <= Math.min(nr - 1, k0 + wdt); k++) { const x = P[i * 2] - c[k * 2], y = P[i * 2 + 1] - c[k * 2 + 1], j = ((Math.floor((Math.atan2(y, x) + PI) / TAU * NT) % NT) + NT) % NT; bins[k * NT + j].push(Math.hypot(x, y)); } }
+      for (let k = 0; k < nr; k++) {
+        let filled = 0; for (let j = 0; j < NT; j++) {
+          const b = bins[k * NT + j]; rad[k * NT + j] = b.length ? pct(b, 0.75) : -1; if (b.length) filled++;
+          let g = -1, gi = -1; for (let q = 1; q < b.length; q++) if (b[q] - b[q - 1] > g) { g = b[q] - b[q - 1]; gi = q; }
+          inner[k * NT + j] = g > 6 ? b[gi - 1] : rad[k * NT + j];
+        }
+        ok[k] = filled >= NT * 0.6 ? 1 : 0; if (!ok[k]) continue;
+        for (let j = 0; j < NT; j++) if (rad[k * NT + j] < 0) { /* fill gaps around the ring */
+          let a = 1, b = 1; while (rad[k * NT + (j - a + NT) % NT] < 0) a++; while (rad[k * NT + (j + b) % NT] < 0) b++;
+          rad[k * NT + j] = lerp(rad[k * NT + (j - a + NT) % NT], rad[k * NT + (j + b) % NT], a / (a + b)); inner[k * NT + j] = rad[k * NT + j];
+        }
+        if (pass === 0) { /* recentre on the outline itself, not on where the scan happened to put points */
+          let ax = 0, ay = 0, ar = 0; for (let j = 0; j < NT; j++) { const t = (j + 0.5) / NT * TAU - PI, r = rad[k * NT + j]; ax += r * r * r * Math.cos(t); ay += r * r * r * Math.sin(t); ar += r * r; }
+          c[k * 2] += (2 / 3) * ax / ar; c[k * 2 + 1] += (2 / 3) * ay / ar;
+        }
+      }
+    }
+    /* short gaps between good rows (holes in the scan, or sparse vertices) are filled from their neighbours */
+    for (let k = 1; k < nr - 1; k++) {
+      if (ok[k]) continue; let a = k - 1, b = k + 1; while (b < nr && !ok[b] && b - a < 6) b++;
+      if (a < 0 || b >= nr || !ok[a] || !ok[b]) continue;
+      for (let q = a + 1; q < b; q++) { const t = (q - a) / (b - a); ok[q] = 1; c[q * 2] = lerp(c[a * 2], c[b * 2], t); c[q * 2 + 1] = lerp(c[a * 2 + 1], c[b * 2 + 1], t);
+        for (let j = 0; j < NT; j++) { rad[q * NT + j] = lerp(rad[a * NT + j], rad[b * NT + j], t); inner[q * NT + j] = lerp(inner[a * NT + j], inner[b * NT + j], t); } }
+    }
+    /* how many separate pieces each slice falls into: one for the forearm, wrist and palm, more where the thumb or fingers stand apart */
+    const parts = new Uint8Array(nr), G = 3, GW = 120, occ = new Uint8Array(GW * GW), lab = new Int32Array(GW * GW), byRow = Array.from({ length: nr }, () => []);
+    for (let i = 0; i < n; i++) byRow[row(i)].push(i);
+    for (let k = 0; k < nr; k++) {
+      if (!ok[k] || byRow[k].length < 20) continue; occ.fill(0); lab.fill(0); let cells = 0;
+      for (const i of byRow[k]) { const gx = Math.floor((P[i * 2] - c[k * 2]) / G) + GW / 2, gy = Math.floor((P[i * 2 + 1] - c[k * 2 + 1]) / G) + GW / 2;
+        if (gx > 0 && gy > 0 && gx < GW - 1 && gy < GW - 1 && !occ[gy * GW + gx]) { occ[gy * GW + gx] = 1; cells++; } }
+      const sizes = []; let id = 0;
+      for (let q0 = 0; q0 < GW * GW; q0++) { if (!occ[q0] || lab[q0]) continue; id++; let sz = 0; const st = [q0]; lab[q0] = id;
+        while (st.length) { const q = st.pop(); sz++; const x = q % GW, y = (q - x) / GW;
+          for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= GW || yy >= GW) continue; const qq = yy * GW + xx; if (occ[qq] && !lab[qq]) { lab[qq] = id; st.push(qq); } } }
+        sizes.push(sz); }
+      parts[k] = sizes.filter(z => z >= Math.max(4, 0.06 * cells)).length;
+    }
+    return { nr, amin, c, rad, inner, ok, parts };
+  }
+  const diam = (rad, k, j) => rad[k * NT + j] + rad[k * NT + (j + NT / 2) % NT];
+  function rowStats(S, k) {
+    let w = 0, th = 1e9, per = 0;
+    for (let j = 0; j < NT / 2; j++) { const d = diam(S.rad, k, j); if (d > w) w = d; if (d < th) th = d; }
+    for (let j = 0; j < NT; j++) { const t0 = (j + 0.5) / NT * TAU, t1 = (j + 1.5) / NT * TAU, r0 = S.rad[k * NT + j], r1 = S.rad[k * NT + (j + 1) % NT]; per += Math.hypot(r1 * Math.cos(t1) - r0 * Math.cos(t0), r1 * Math.sin(t1) - r0 * Math.sin(t0)); }
+    return { w, th, per, asp: w / th };
+  }
+
+  /* Fits the scan. o: tape (wrist circumference, mm), side, flip (swap ends), crease (mm, moves the wrist line),
+     rot (degrees, turns the palm direction), thumbRot (degrees), thumbZ (mm). */
+  function fitScan(mesh, o = {}) {
+    const warnings = [], src = mesh.pos, nv = src.length / 3, step = Math.max(1, Math.ceil(nv / 150000));
+    const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+    for (let i = 0; i < nv; i += step) for (let c = 0; c < 3; c++) { const x = src[i * 3 + c]; if (x < lo[c]) lo[c] = x; if (x > hi[c]) hi[c] = x; }
+    const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]), unit = diag < 5 ? 1000 : diag < 80 ? 10 : 1;
+    let pts = []; for (let i = 0; i < nv; i += step) pts.push(src[i * 3] * unit, src[i * 3 + 1] * unit, src[i * 3 + 2] * unit);
+    pts = Float64Array.from(pts); let n = pts.length / 3;
+
+    /* a table or floor in the scan: the largest flat patch holding many points */
+    const R = rng(7); let best = null;
+    for (let it = 0; it < 240 && n > 2000; it++) {
+      const [a, b, c] = [0, 1, 2].map(() => Math.floor(R() * n) * 3), A = [pts[a], pts[a + 1], pts[a + 2]];
+      const nn = cross(sub([pts[b], pts[b + 1], pts[b + 2]], A), sub([pts[c], pts[c + 1], pts[c + 2]], A)); if (Math.hypot(...nn) < 1e-6) continue;
+      const N = norm(nn), d = dot(N, A); let cnt = 0, tot = 0;
+      for (let i = 0; i < n; i += 37) { tot++; if (Math.abs(N[0] * pts[i * 3] + N[1] * pts[i * 3 + 1] + N[2] * pts[i * 3 + 2] - d) < 2.5) cnt++; }
+      if (!best || cnt > best.cnt) best = { cnt, frac: cnt / tot, N, d };
+    }
+    let isTable = false;
+    if (best && best.frac > 0.05) { /* only a big flat patch counts as a table: an arm is never flat over 150 mm both ways */
+      const u1 = basisFor(best.N), lo2 = [1e9, 1e9], hi2 = [-1e9, -1e9];
+      for (let i = 0; i < n; i += 3) { const p = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]]; if (Math.abs(dot(best.N, p) - best.d) < 2.5) for (let c = 0; c < 2; c++) { const q = dot(u1[c], p); if (q < lo2[c]) lo2[c] = q; if (q > hi2[c]) hi2[c] = q; } }
+      isTable = hi2[0] - lo2[0] > 150 && hi2[1] - lo2[1] > 150;
+    }
+    if (isTable) {
+      let up = 0, dn = 0; for (let i = 0; i < n; i++) { const s = dot(best.N, [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]]) - best.d; if (s > 6) up++; else if (s < -6) dn++; }
+      const sg = up >= dn ? 1 : -1, keep = []; for (let i = 0; i < n; i++) { const p = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]]; if (sg * (dot(best.N, p) - best.d) > 5) keep.push(...p); }
+      pts = Float64Array.from(keep); n = pts.length / 3;
+    }
+    /* keep the biggest connected piece: the arm, not stray furniture */
+    const V = 6, vk = (x, y, z) => (Math.floor(x / V) + 600) * 1440000 + (Math.floor(y / V) + 600) * 1200 + (Math.floor(z / V) + 600);
+    const vox = new Map(); for (let i = 0; i < n; i++) { const k = vk(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]); vox.set(k, (vox.get(k) || 0) + 1); }
+    const comp = new Map(); let bestComp = -1, bestN = 0, cid = 0;
+    for (const k0 of vox.keys()) {
+      if (comp.has(k0)) continue; const q = [k0]; comp.set(k0, cid); let tot = 0;
+      while (q.length) { const k = q.pop(); tot += vox.get(k); const ix = Math.floor(k / 1440000), iy = Math.floor((k % 1440000) / 1200), iz = k % 1200;
+        for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) { const kk = (ix + dx) * 1440000 + (iy + dy) * 1200 + iz + dz; if (vox.has(kk) && !comp.has(kk)) { comp.set(kk, cid); q.push(kk); } } }
+      if (tot > bestN) { bestN = tot; bestComp = cid; } cid++;
+    }
+    { const keep = []; for (let i = 0; i < n; i++) if (comp.get(vk(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2])) === bestComp) keep.push(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]); pts = Float64Array.from(keep); n = pts.length / 3; }
+    if (n < 2000) throw new Error('Could not find a hand and forearm in this scan.');
+    const keepVox = new Set(); for (const [k, c] of comp) if (c === bestComp) keepVox.add(k);
+
+    const mean = [0, 0, 0]; for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) mean[c] += pts[i * 3 + c] / n;
+    let a = principal(pts, n, mean), [e1, e2] = basisFor(a), S = sliceRows(pts, n, mean, a, e1, e2);
+    let rows = []; for (let k = 0; k < S.nr; k++) if (S.ok[k]) rows.push(k);
+    if (rows.length < 40) throw new Error('The scan is too short or patchy. It should run from mid-forearm past the knuckles.');
+    /* the hand is flatter than the forearm: point +z toward the flatter end */
+    const q = Math.max(5, Math.floor(rows.length / 4)), aspA = rows.slice(0, q).reduce((s, k) => s + rowStats(S, k).asp, 0) / q, aspB = rows.slice(-q).reduce((s, k) => s + rowStats(S, k).asp, 0) / q;
+    if ((aspA > aspB) !== !!o.flip) { a = a.map(x => -x); [e1, e2] = basisFor(a); S = sliceRows(pts, n, mean, a, e1, e2); rows = []; for (let k = 0; k < S.nr; k++) if (S.ok[k]) rows.push(k); }
+    const k0 = rows[0], k1 = rows[rows.length - 1];
+
+    /* wrist crease: the narrowest waist between forearm and palm, with the clearest rise on both sides */
+    const per = new Float64Array(S.nr); for (const k of rows) per[k] = rowStats(S, k).per;
+    const ps = new Float64Array(S.nr); for (const k of rows) { let s = 0, c = 0; for (let d = -3; d <= 3; d++) if (S.ok[k + d]) { s += per[k + d]; c++; } ps[k] = s / c; }
+    /* the wrist lies before the thumb or fingers split away from the hand: find the first lasting split from the forearm end */
+    let kSplit = k1 - 8; for (const k of rows) { if (k < k0 + 15) continue; let run = 0; for (let d = 0; d < 4; d++) if (S.parts[k + d] >= 2) run++; if (run >= 4) { kSplit = Math.min(kSplit, k - 4); break; } }
+    const span = Math.round(90 / DZ); let kc = -1, prom = -1;
+    for (let k = k0 + 8; k <= kSplit; k++) {
+      if (!S.ok[k]) continue; let l = 0, r = 0;
+      for (let d = 1; d <= span; d++) { if (S.ok[k - d]) l = Math.max(l, ps[k - d]); if (S.ok[k + d]) r = Math.max(r, ps[k + d]); }
+      const p = Math.min(l, r) - ps[k]; if (p >= 6 && (kc < 0 || ps[k] < ps[kc])) kc = k; prom = Math.max(prom, p);
+    }
+    let kw = kc;
+    if (kc < 0 || prom < 6) { kw = kc = Math.round(lerp(k0, k1, 0.55)); warnings.push('Could not find the wrist clearly. Check the wrist line.'); }
+    else { /* the crease sits where the hand starts to widen, at the far end of the narrow waist */
+      const wd = k => { let s2 = 0, c = 0; for (let d = -2; d <= 2; d++) if (S.ok[k + d]) { s2 += rowStats(S, k + d).w; c++; } return s2 / c; };
+      kw = kc; const floor = wd(kc); while (kc < k1 - 4 && S.ok[kc + 1] && wd(kc + 1) <= floor * 1.06) kc++;
+    }
+    /* scale from the tape measurement around the narrowest part of the wrist */
+    const s = o.tape ? o.tape / per[kw] : 1, dz = DZ * s;
+    if (!o.tape && (per[kw] < 110 || per[kw] > 260)) warnings.push('The scan size looks off. Enter your wrist measurement to set the scale.');
+    const zOf = k => (k - kc) * dz - (o.crease || 0);
+
+    /* palm direction: the thin direction of the palm; thumb: what sticks out beside it */
+    const acc = new Float64Array(NT / 2), tacc = new Float64Array(NT), tz = new Float64Array(NT);
+    /* the palm proper: the flattest rows past the wrist */
+    const asps = rows.filter(k => { const z = zOf(k); return z > 15 && z < 90; }).map(k => rowStats(S, k).asp).sort((x, y) => y - x);
+    const palmAsp = asps.length ? asps[Math.floor(asps.length / 3)] - 1e-9 : 0;
+    for (const k of rows) {
+      const z = zOf(k);
+      if (z > 15 && z < 90 && rowStats(S, k).asp > palmAsp) for (let j = 0; j < NT / 2; j++) acc[j] += diam(S.rad, k, j);
+      if (z > 0 && z < 60) for (let j = 0; j < NT; j++) {
+        const w = []; for (let d = -14; d <= 14; d++) w.push(S.rad[k * NT + (j + d + NT) % NT]);
+        const res = Math.max(0, S.rad[k * NT + j] - pct(w, 0.5)); tacc[j] += res; tz[j] += res * z;
+      }
+    }
+    let jt = 0; { let bv = -1; for (let j = 0; j < NT; j++) { let v = 0; for (let d = -3; d <= 3; d++) v += tacc[(j + d + NT) % NT]; if (v > bv) { bv = v; jt = j; } } }
+    let nz = 0; for (const k of rows) { const z = zOf(k); if (z > 0 && z < 60) nz++; }
+    const thumbStrength = tacc[jt] / Math.max(1, nz), thumbFound = thumbStrength > 1.5;
+    let zBase = 28; if (thumbFound) { const pr = []; for (const k of rows) { const z = zOf(k); if (z > 0 && z < 60) { const w = []; for (let d = -14; d <= 14; d++) w.push(S.rad[k * NT + (jt + d + NT) % NT]); pr.push([z, S.rad[k * NT + jt] - pct(w, 0.5)]); } }
+      const mx = Math.max(...pr.map(p => p[1])), first = pr.find(p => p[1] > 0.35 * mx); if (first) zBase = first[0]; }
+    let jth = 0; { let bv = 1e18; for (let j = 0; j < NT / 2; j++) if (acc[j] && acc[j] < bv) { bv = acc[j]; jth = j; } }
+    const angOf = j => (j + 0.5) / NT * TAU - PI;
+    let alpha = angOf(jth); const side = o.side === 'left' ? -1 : 1;
+    if (thumbFound && Math.cos(angOf(jt) - (alpha + PI / 2)) * side < 0) alpha += PI;
+    alpha += (o.rot || 0) * DEG;
+    if (!thumbFound) warnings.push('Could not find the thumb. Check the thumb hole position.');
+    let width = 0; for (let j = 1; j < NT; j++) if (tacc[j] > 0.4 * tacc[jt] && Math.abs(wrap(angOf(j) - angOf(jt))) < 0.8) width++;
+
+    /* resample into the arm frame */
+    const nr = k1 - k0 + 1, rad = new Float64Array(nr * NT), cx = new Float64Array(nr), cy = new Float64Array(nr);
+    for (let r = 0; r < nr; r++) {
+      const k = k0 + r, c1 = S.c[k * 2], c2 = S.c[k * 2 + 1];
+      cx[r] = s * (c1 * Math.cos(alpha) + c2 * Math.sin(alpha)); cy[r] = s * (-c1 * Math.sin(alpha) + c2 * Math.cos(alpha));
+      const kk = S.ok[k] ? k : rows.reduce((b, x) => Math.abs(x - k) < Math.abs(b - k) ? x : b, rows[0]);
+      for (let j = 0; j < NT; j++) { const f = ((angOf(j) + alpha + PI) / TAU * NT - 0.5 + NT * 4) % NT, j0 = Math.floor(f), t = f - j0; rad[r * NT + j] = s * lerp(S.rad[kk * NT + j0 % NT], S.rad[kk * NT + (j0 + 1) % NT], t); }
+    }
+    const zr0 = zOf(k0);
+    const thumb = {
+      theta: thumbFound ? wrap(angOf(jt) - alpha) + (o.thumbRot || 0) * DEG : side * 100 * DEG + (o.thumbRot || 0) * DEG,
+      z: 0, base: zBase,
+      r: clamp(width / NT * TAU * 0.5 * (per[kc] * s / TAU), 9, 15), found: thumbFound
+    };
+    thumb.z = clamp(zBase + 0.8 * thumb.r, 14, 45) + (o.thumbZ || 0);
+    /* the splint goes around the palm, not out along the thumb: where the thumb stands apart from the palm, use the palm's surface */
+    const raw = Float64Array.from(rad);
+    for (let r = 0; r < nr; r++) {
+      const k = k0 + r, z = zr0 + r * dz; if (z < thumb.z - 25 || z > thumb.z + 60 || !S.ok[k]) continue;
+      for (let j = 0; j < NT; j++) {
+        const th = angOf(j); if (Math.abs(wrap(th - thumb.theta)) > 55 * DEG) continue;
+        const f = ((th + alpha + PI) / TAU * NT - 0.5 + NT * 4) % NT, j0 = Math.floor(f), tt = f - j0;
+        rad[r * NT + j] = Math.min(rad[r * NT + j], s * lerp(S.inner[k * NT + j0 % NT], S.inner[k * NT + (j0 + 1) % NT], tt));
+      }
+    }
+    for (let pass = 0; pass < 3; pass++) { /* light smoothing around and along */
+      const t = Float64Array.from(rad);
+      for (let r = 0; r < nr; r++) for (let j = 0; j < NT; j++) {
+        const g = (rr, jj) => t[clamp(rr, 0, nr - 1) * NT + (jj + NT) % NT];
+        rad[r * NT + j] = (6 * g(r, j) + 4 * (g(r, j - 1) + g(r, j + 1)) + g(r, j - 2) + g(r, j + 2) + 4 * (g(r - 1, j) + g(r + 1, j)) + g(r - 2, j) + g(r + 2, j)) / 26;
+      }
+    }
+    const X = e1.map((v, i) => v * Math.cos(alpha) + e2[i] * Math.sin(alpha)), Y = e1.map((v, i) => -v * Math.sin(alpha) + e2[i] * Math.cos(alpha));
+    const Oc = mean.map((m, i) => m + a[i] * (S.amin + (kc + 0.5) * DZ + (o.crease || 0) / s));
+    const H = { nr, nt: NT, dz, z0: zr0, rad, raw, cx, cy, thumb, side: o.side === 'left' ? 'left' : 'right', wristCirc: per[kw] * s, waistZ: zOf(kw), scaled: !!o.tape, warnings,
+      frame: { O: Oc, X, Y, Z: a, unit, s }, voxel: { V, keep: keepVox, vk } };
+    H.zMin = H.z0; H.zMax = H.z0 + (nr - 1) * dz;
+    { /* the scan's points in the arm frame, for cutting the thumb opening where the thumb really is */
+      const st = Math.max(1, Math.ceil(n / 120000)), out = new Float32Array(Math.ceil(n / st) * 3); let q = 0;
+      for (let i = 0; i < n; i += st) { const d = [pts[i * 3] - Oc[0], pts[i * 3 + 1] - Oc[1], pts[i * 3 + 2] - Oc[2]]; out[q++] = s * dot(d, X); out[q++] = s * dot(d, Y); out[q++] = s * dot(d, a); }
+      H.pts = out.subarray(0, q);
+    }
+    return H;
+  }
+  /* radius of the fitted surface at angle th and height z */
+  function radiusAt(H, th, z, raw) {
+    const R = raw ? H.raw : H.rad, f = clamp((z - H.z0) / H.dz, 0, H.nr - 1), r0 = Math.floor(f), r1 = Math.min(H.nr - 1, r0 + 1), t = f - r0;
+    const g = ((wrap(th) + PI) / TAU * NT - 0.5 + NT) % NT, j0 = Math.floor(g), u = g - j0, j1 = (j0 + 1) % NT;
+    return lerp(lerp(R[r0 * NT + j0], R[r0 * NT + j1], u), lerp(R[r1 * NT + j0], R[r1 * NT + j1], u), t);
+  }
+  function centerAt(H, z) { const f = clamp((z - H.z0) / H.dz, 0, H.nr - 1), r0 = Math.floor(f), r1 = Math.min(H.nr - 1, r0 + 1), t = f - r0; return [lerp(H.cx[r0], H.cx[r1], t), lerp(H.cy[r0], H.cy[r1], t)]; }
+  /* the scan's own triangles, moved into the arm frame, without the table or anything not connected to the arm */
+  function scanInFrame(mesh, H) {
+    const { O, X, Y, Z, unit, s } = H.frame, { keep, vk } = H.voxel, p = mesh.pos, n = p.length / 3, P = new Float32Array(n * 3), ok = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const w = [p[i * 3] * unit, p[i * 3 + 1] * unit, p[i * 3 + 2] * unit], d = sub(w, O);
+      P[i * 3] = s * dot(d, X); P[i * 3 + 1] = s * dot(d, Y); P[i * 3 + 2] = s * dot(d, Z); ok[i] = keep.has(vk(w[0], w[1], w[2])) ? 1 : 0;
+    }
+    let idx = null;
+    if (mesh.idx) { const f = []; for (let i = 0; i < mesh.idx.length; i += 3) { const a = mesh.idx[i], b = mesh.idx[i + 1], c = mesh.idx[i + 2]; if (ok[a] && ok[b] && ok[c]) f.push(a, b, c); } idx = new Uint32Array(f); }
+    return { pos: P, idx, ok };
+  }
+  /* smooth surface of the fit, for when a scan has no triangles */
+  function armSurface(H) {
+    const pos = [], idx = [], step = 2;
+    for (let r = 0; r < H.nr; r += step) { const z = H.z0 + r * H.dz; for (let j = 0; j <= NT; j++) { const th = (j + 0.5) / NT * TAU - PI, R = radiusAt(H, th, z, true), c = centerAt(H, z); pos.push(c[0] + R * Math.cos(th), c[1] + R * Math.sin(th), z); } }
+    const rows = Math.floor((H.nr - 1) / step) + 1;
+    for (let r = 0; r < rows - 1; r++) for (let j = 0; j < NT; j++) { const a = r * (NT + 1) + j, b = a + NT + 1; idx.push(a, b, a + 1, a + 1, b, b + 1); }
+    return { pos: new Float32Array(pos), idx: new Uint32Array(idx) };
+  }
+
+  /* ---------- the flat pattern ---------- */
+  /* Unrolls the splint's mid-surface: each ring is laid out by its own length around the arm, and rings are spaced
+     by their distance along the splint's centre line. Rings differ in length, so the outline follows the arm. */
+  function buildMaps(H, P, t, zA, zB) {
+    const thA = P.opening === 'ulnar' ? (H.side === 'left' ? 1 : -1) * PI / 2 + PI : 0; /* centre line, opposite the opening */
+    const off = P.gap + P.swelling + t / 2, kA = Math.max(0, Math.floor((zA - H.z0) / H.dz)), kB = Math.min(H.nr - 1, Math.ceil((zB - H.z0) / H.dz));
+    const M = NT * 2, rows = [];
+    for (let k = kA; k <= kB; k++) {
+      const z = H.z0 + k * H.dz, c = centerAt(H, z), U = new Float64Array(M + 1), Phi = new Float64Array(M + 1); let px = 0, py = 0;
+      for (let i = 0; i <= M; i++) {
+        const ph = thA - PI + i / M * TAU, R = radiusAt(H, ph, z) + off, x = c[0] + R * Math.cos(ph), y = c[1] + R * Math.sin(ph);
+        Phi[i] = ph; U[i] = i ? U[i - 1] + Math.hypot(x - px, y - py) : 0; px = x; py = y;
+      }
+      const mid = U[M / 2]; for (let i = 0; i <= M; i++) U[i] -= mid;
+      const Ra = radiusAt(H, thA, z) + off;
+      rows.push({ z, U, Phi, C: U[M] - U[0], A: [c[0] + Ra * Math.cos(thA), c[1] + Ra * Math.sin(thA), z], Ra });
+    }
+    let v = 0; rows.forEach((r, i) => { if (i) v += Math.hypot(...sub(r.A, rows[i - 1].A)); r.v = v; });
+    const v0 = vOfZRows(rows, 0); rows.forEach(r => { r.v -= v0; });
+    return { rows, thA, off, M };
+  }
+  function vOfZRows(rows, z) { for (let i = 1; i < rows.length; i++) if (rows[i].z >= z) { const a = rows[i - 1], b = rows[i], t = (z - a.z) / (b.z - a.z); return lerp(a.v, b.v, t); } return z < rows[0].z ? rows[0].v : rows[rows.length - 1].v; }
+  function rowAtV(maps, v) {
+    const R = maps.rows; if (v <= R[0].v) return { i: 0, t: 0 }; if (v >= R[R.length - 1].v) return { i: R.length - 2, t: 1 };
+    let lo = 0, hi = R.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (R[m].v <= v) lo = m; else hi = m; }
+    return { i: lo, t: (v - R[lo].v) / (R[hi].v - R[lo].v) };
+  }
+  function phiAtU(row, u) {
+    const U = row.U; if (u <= U[0]) return row.Phi[0]; if (u >= U[U.length - 1]) return row.Phi[U.length - 1];
+    let lo = 0, hi = U.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (U[m] <= u) lo = m; else hi = m; }
+    return lerp(row.Phi[lo], row.Phi[hi], (u - U[lo]) / (U[hi] - U[lo]));
+  }
+  function uAtPhi(row, ph) { const M = row.U.length - 1, f = clamp((wrap(ph - row.Phi[0]) + (wrap(ph - row.Phi[0]) < 0 ? TAU : 0)) / TAU * M, 0, M), i = Math.min(M - 1, Math.floor(f)); return lerp(row.U[i], row.U[i + 1], f - i); }
+  /* where a point of the flat part (u, v, w above the bed) ends up once formed: w = 0 is the face against the skin */
+  function formedAt(H, maps, u, v, w) {
+    const { i, t } = rowAtV(maps, v), a = maps.rows[i], b = maps.rows[Math.min(maps.rows.length - 1, i + 1)];
+    let pa = phiAtU(a, u), pb = phiAtU(b, u); pb = pa + wrap(pb - pa);
+    const ph = lerp(pa, pb, t), z = lerp(a.z, b.z, t), c = centerAt(H, z), R = radiusAt(H, ph, z) + maps.off - maps.t / 2 + w;
+    return [c[0] + R * Math.cos(ph), c[1] + R * Math.sin(ph), z];
+  }
+
+  /* Poisson-disc points with spacing sp(x, y), inside the box */
+  function poisson(x0, y0, x1, y1, sp, R) {
+    const cell = 4, gw = Math.ceil((x1 - x0) / cell), gh = Math.ceil((y1 - y0) / cell), grid = Array.from({ length: gw * gh }, () => []), pts = [], act = [];
+    const add = p => { pts.push(p); act.push(p); grid[Math.min(gh - 1, Math.floor((p[1] - y0) / cell)) * gw + Math.min(gw - 1, Math.floor((p[0] - x0) / cell))].push(p); };
+    const far = (x, y, d) => { const r = Math.ceil(d / cell), gx = Math.floor((x - x0) / cell), gy = Math.floor((y - y0) / cell);
+      for (let j = Math.max(0, gy - r); j <= Math.min(gh - 1, gy + r); j++) for (let i = Math.max(0, gx - r); i <= Math.min(gw - 1, gx + r); i++) for (const q of grid[j * gw + i]) if ((q[0] - x) ** 2 + (q[1] - y) ** 2 < Math.min(d, q[2]) ** 2) return false; return true; };
+    add([lerp(x0, x1, 0.5), lerp(y0, y1, 0.5), sp(lerp(x0, x1, 0.5), lerp(y0, y1, 0.5))]);
+    while (act.length) {
+      const k = Math.floor(R() * act.length), p = act[k]; let placed = false;
+      for (let tries = 0; tries < 24; tries++) {
+        const a = R() * TAU, d = p[2] * (1 + R()), x = p[0] + d * Math.cos(a), y = p[1] + d * Math.sin(a);
+        if (x < x0 || x > x1 || y < y0 || y > y1) continue; const s = sp(x, y);
+        if (far(x, y, s)) { add([x, y, s]); placed = true; break; }
+      }
+      if (!placed) act.splice(k, 1);
+    }
+    return pts;
+  }
+
+  /* lays out one splint at thickness t: outline, thumb hole, strap slots and openings, on a grid of h mm */
+  function layout(H, P, t, ribScale) {
+    const h = 0.5, zProx = -P.forearm, zPalm = P.palm, zDors = Math.min(P.dorsal, P.palm), warnings = [];
+    const lo = H.zMin + 4, hiZ = H.zMax - 4;
+    const zA = Math.max(zProx, lo); let zB = Math.min(zPalm, hiZ);
+    /* where the thumb would pass through the shell: scan points that fall inside the material (or just under it),
+       on the thumb's side. The opening is cut around these, so it follows the real thumb, whatever its shape. */
+    const th = H.thumb, clr = P.gap + P.swelling, cross = [];
+    if (H.pts) for (let k = 0; k < H.pts.length; k += 3) {
+      const z = H.pts[k + 2]; if (z < zA || z > th.z + 45) continue;
+      const c = centerAt(H, z), x = H.pts[k] - c[0], y = H.pts[k + 1] - c[1], ang = Math.atan2(y, x); if (Math.abs(wrap(ang - th.theta)) > 75 * DEG) continue;
+      const r = Math.hypot(x, y), Ri = radiusAt(H, ang, z) + clr; if (r > Ri - 0.5 && r < Ri + t + 1.2) cross.push(ang, z);
+    }
+    const hasThumb = cross.length >= 16; let zc0 = 1e9, zc1 = -1e9; for (let k = 1; k < cross.length; k += 2) { zc0 = Math.min(zc0, cross[k]); zc1 = Math.max(zc1, cross[k]); }
+    /* no thumb opening: the palm piece has to stop before the thumb meets it */
+    const noThumb = P.thumb === 'none', zThumbStop = hasThumb ? Math.max(8, zc0 - 5) : Math.max(12, th.base - 6);
+    if (noThumb && zB > zThumbStop) { zB = zThumbStop; warnings.push(`Without a thumb opening the palm piece stops ${Math.round(zB)} mm past the wrist, before the thumb, so it holds the wrist less firmly.`); }
+    if (zA > zProx + 1) warnings.push(`The scan only reaches ${Math.round(-zA)} mm up the forearm, so the splint is that long.`);
+    if (zB < zPalm - 1 && !noThumb) warnings.push(`The scan only reaches ${Math.round(zB)} mm past the wrist, so the palm piece is shorter.`);
+    /* a thumb hole needs material carried past the thumb on that side: a loop that reaches beyond it */
+    const needOpening = hasThumb && !noThumb && zc0 < zB + 1, wantLoop = P.thumb === 'hole' && needOpening;
+    const zTop = wantLoop ? Math.min(hiZ, Math.max(zB, zc1 + 16)) : zB;
+    const maps = buildMaps(H, P, t, zA - 14, zTop + 14); maps.t = t;
+    const vP = vOfZRows(maps.rows, zA), vD = vOfZRows(maps.rows, zB), vDo = vOfZRows(maps.rows, Math.min(zDors, zB)), vTop = vOfZRows(maps.rows, zTop);
+    const halfAt = v => { const { i, t: f } = rowAtV(maps, v); return P.cover * lerp(maps.rows[i].C, maps.rows[Math.min(maps.rows.length - 1, i + 1)].C, f) / 2; };
+    let hu = 0; for (const r of maps.rows) hu = Math.max(hu, P.cover * r.C / 2);
+    const u0 = -hu - 12, v0 = vP - 12, W = Math.ceil((2 * hu + 24) / h), Ht = Math.ceil((Math.max(vD, vTop) - vP + 24) / h), N = W * Ht;
+    const U = i => u0 + (i + 0.5) * h, Vv = j => v0 + (j + 0.5) * h;
+    const halfRow = new Float64Array(Ht); for (let j = 0; j < Ht; j++) halfRow[j] = halfAt(Vv(j));
+    const halfD = halfAt(vD);
+
+    /* the thumb's footprint on the flat part: the convex outline of the crossing points, with 3 mm to spare */
+    const T = new Uint8Array(N); let ut = 0, vt = 0, au = 0, vLo = 0, vHi = 0;
+    if (needOpening) {
+      const fp = []; for (let k = 0; k < cross.length; k += 2) { const z = cross[k + 1], v = vOfZRows(maps.rows, z), row = maps.rows[rowAtV(maps, v).i]; fp.push([uAtPhi(row, cross[k]), v]); }
+      fp.sort((A, B) => A[0] - B[0] || A[1] - B[1]);
+      const cr = (o, A, B) => (A[0] - o[0]) * (B[1] - o[1]) - (A[1] - o[1]) * (B[0] - o[0]), lw = [], up = [];
+      for (const q of fp) { while (lw.length > 1 && cr(lw[lw.length - 2], lw[lw.length - 1], q) <= 0) lw.pop(); lw.push(q); }
+      for (let k = fp.length - 1; k >= 0; k--) { const q = fp[k]; while (up.length > 1 && cr(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop(); up.push(q); }
+      const hull = lw.slice(0, -1).concat(up.slice(0, -1));
+      let u1 = 1e9, u2 = -1e9; vLo = 1e9; vHi = -1e9; for (const [u, v] of hull) { u1 = Math.min(u1, u); u2 = Math.max(u2, u); vLo = Math.min(vLo, v); vHi = Math.max(vHi, v); }
+      for (let j = 0; j < Ht; j++) { const v = Vv(j); if (v < vLo - 1 || v > vHi + 1) continue; for (let i = 0; i < W; i++) { const u = U(i); if (u < u1 - 1 || u > u2 + 1) continue;
+        let inside = hull.length > 2; for (let k = 0; k < hull.length && inside; k++) if (cr(hull[k], hull[(k + 1) % hull.length], [u, v]) < 0) inside = false;
+        T[j * W + i] = inside ? 1 : 0; } }
+      const Td = dilate(T, 3, W, Ht, h); T.set(Td);
+      ut = (u1 + u2) / 2; au = (u2 - u1) / 2 + 3; vt = (vLo + vHi) / 2; vLo -= 3; vHi += 3;
+    }
+    const vDist0 = u => vD - (vD - vDo) * smooth(0.3, 0.85, Math.abs(u) / halfD), vLoop = vHi + 10;
+    const room = needOpening && Math.abs(ut) + au + 7 <= halfAt(vt); let loop = wantLoop && room && vLoop <= vTop + 0.5;
+    let vDist = loop ? u => Math.max(vDist0(u), lerp(vDist0(u), vLoop, 1 - smooth(au + 8, au + 24, Math.abs(u - ut)))) : vDist0;
+    const outline = () => { let o = new Uint8Array(N);
+      for (let j = 0; j < Ht; j++) { const v = Vv(j); for (let i = 0; i < W; i++) { const u = U(i); o[j * W + i] = Math.abs(u) <= halfRow[j] && v >= vP && v <= vDist(u) ? 1 : 0; } }
+      return openM(closeM(o, 6, W, Ht, h), 7, W, Ht, h); };
+    let O = outline(), loopBlocked = false;
+    if (loop && H.pts) { /* the loop past the thumb must not run into the thumb or a finger further on */
+      let hits = 0;
+      for (let k = 0; k < H.pts.length && hits < 6; k += 3) {
+        const z = H.pts[k + 2]; if (z < zB - 5 || z > zTop + 2) continue;
+        const c = centerAt(H, z), x = H.pts[k] - c[0], y = H.pts[k + 1] - c[1], ang = Math.atan2(y, x), r = Math.hypot(x, y), Ri = radiusAt(H, ang, z) + clr;
+        if (r < Ri - 0.5 || r > Ri + t + 1.2) continue;
+        const v = vOfZRows(maps.rows, z), u = uAtPhi(maps.rows[rowAtV(maps, v).i], ang), i = Math.floor((u - u0) / h), j = Math.floor((v - v0) / h);
+        if (i >= 0 && j >= 0 && i < W && j < Ht && O[j * W + i] && !T[j * W + i]) hits++;
+      }
+      if (hits >= 4) { loop = false; loopBlocked = true; vDist = vDist0; O = outline(); }
+    }
+
+    /* thumb hole, or a cutout open to the edge: the footprint carried on to the far edge */
+    const tight = needOpening && (!room || vDist(ut) - vHi < 9);
+    const mode = !needOpening ? (noThumb ? 'none' : 'clear') : P.thumb === 'cutout' || tight ? 'cutout' : 'hole', notch = mode === 'cutout';
+    if (P.thumb === 'hole' && loopBlocked) warnings.push('A loop past your thumb would press on the thumb or the next finger in this pose, so the thumb hole opens to the edge as a cutout.');
+    else if (P.thumb === 'hole' && tight) warnings.push('There is no room for material around the thumb on this side, so the thumb hole opens to the edge as a cutout.');
+    if (notch) for (let i = 0; i < W; i++) { let on = false; for (let j = 0; j < Ht; j++) { if (T[j * W + i]) on = true; else if (on) T[j * W + i] = 1; } }
+    const thumbClear = Math.abs(ut) < halfD - 4;
+    if (!thumbClear && needOpening) warnings.push('The thumb sits near the opening, so the thumb hole opens into the edge.');
+
+    /* strap slots: three straps across the opening, kept clear of the thumb hole */
+    const Sl = new Uint8Array(N), slots = [], Td = dilate(T, 8, W, Ht, h);
+    const zs = [zA + 20, (zA + 20 + Math.min(-14, zB)) / 2, Math.min(-14, zB - 10)];
+    for (const z of zs) {
+      const v = vOfZRows(maps.rows, z), hw = halfAt(v);
+      for (const sg of [-1, 1]) {
+        const us = sg * (hw - 9), ic = Math.floor((us - u0) / h), jc = Math.floor((v - v0) / h); if (ic < 0 || ic >= W || jc < 0 || jc >= Ht || Td[jc * W + ic] || !O[jc * W + ic]) continue;
+        slots.push({ u: us, v, z });
+        for (let j = Math.max(0, jc - 30); j < Math.min(Ht, jc + 30); j++) for (let i = Math.max(0, ic - 8); i < Math.min(W, ic + 8); i++) if (Math.abs(U(i) - us) <= 2.2 && Math.abs(Vv(j) - v) <= 13.5) Sl[j * W + i] = 1;
+      }
+    }
+    /* parts that stay solid: a border, and rims around the thumb hole and slots */
+    const dOut = edt(notM(O), W, Ht, h), rimT = dilate(T, 4.5, W, Ht, h), rimS = dilate(Sl, 6.5, W, Ht, h);
+    /* openings: rounded cells between organic ribs, smaller and with heavier ribs around the wrist where bending is greatest */
+    let Vh = new Uint8Array(N);
+    if (P.vent !== 'solid') {
+      const base = P.vent === 'open' ? 17 : 13, R = rng(11);
+      const sp = (u, v) => base * (1 - 0.28 * Math.exp(-((v / 32) ** 2))) * (1 - 0.15 * Math.exp(-(((u - ut) ** 2 + (v - vt) ** 2) / 900)));
+      const seeds = poisson(u0, v0, u0 + W * h, v0 + Ht * h, sp, R), cs = 10, gw = Math.ceil(W * h / cs) + 1, gh = Math.ceil(Ht * h / cs) + 1, G = Array.from({ length: gw * gh }, () => []);
+      for (const p of seeds) G[Math.floor((p[1] - v0) / cs) * gw + Math.floor((p[0] - u0) / cs)].push(p);
+      const rib = P.rib * ribScale;
+      for (let j = 0; j < Ht; j++) {
+        const v = Vv(j), half = rib / 2 * (1 + 0.6 * Math.exp(-((v / 28) ** 2))), gy = Math.floor((v - v0) / cs);
+        for (let i = 0; i < W; i++) {
+          const id = j * W + i; if (!O[id] || dOut[id] < 5.5 || rimT[id] || rimS[id]) continue;
+          const u = U(i), gx = Math.floor((u - u0) / cs); let f1 = 1e9, f2 = 1e9;
+          for (let b = Math.max(0, gy - 2); b <= Math.min(gh - 1, gy + 2); b++) for (let a = Math.max(0, gx - 2); a <= Math.min(gw - 1, gx + 2); a++) for (const p of G[b * gw + a]) { const d = Math.hypot(p[0] - u, p[1] - v); if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) f2 = d; }
+          if ((f2 - f1) / 2 > half) Vh[id] = 1;
+        }
+      }
+      Vh = openM(Vh, 2.4, W, Ht, h);
+    }
+    let Sd = new Uint8Array(N); for (let i = 0; i < N; i++) Sd[i] = O[i] && !T[i] && !Sl[i] && !Vh[i] ? 1 : 0;
+    Sd = openM(Sd, 1.1, W, Ht, h);
+    { /* keep the one main piece */
+      const lab = new Int32Array(N).fill(-1); let bestL = -1, bestC = 0, L = 0;
+      for (let s0 = 0; s0 < N; s0++) { if (!Sd[s0] || lab[s0] >= 0) continue; const st = [s0]; lab[s0] = L; let c = 0;
+        while (st.length) { const q = st.pop(); c++; const x = q % W, y = (q - x) / W; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= Ht) continue; const r = yy * W + xx; if (Sd[r] && lab[r] < 0) { lab[r] = L; st.push(r); } } }
+        if (c > bestC) { bestC = c; bestL = L; } L++; }
+      for (let i = 0; i < N; i++) if (lab[i] !== bestL) Sd[i] = 0;
+    }
+    const dIn = edt(notM(Sd), W, Ht, h), dO = edt(Sd, W, Ht, h), sd = new Float32Array(N);
+    for (let i = 0; i < N; i++) sd[i] = Sd[i] ? dIn[i] - h / 2 : -(dO[i] - h / 2);
+    let area = 0; for (let i = 0; i < N; i++) area += Sd[i]; area *= h * h;
+    let outlineArea = 0; for (let i = 0; i < N; i++) outlineArea += O[i] && !T[i] ? 1 : 0; outlineArea *= h * h;
+    return { h, W, Ht, u0, v0, solid: Sd, sd, maps, area, openFrac: 1 - area / outlineArea, slots, thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt };
+  }
+
+  /* Bending check across the wrist: the formed cross-section, with its openings, against the wrist moment. */
+  function strength(H, P, L, t) {
+    const mat = MATERIALS[P.material], M = LOADS[P.activity], allow = mat.strength * mat.knock, off = P.gap + P.swelling + t / 2;
+    let worst = null;
+    for (let z = Math.max(L.zA, -18); z <= Math.min(L.zB, 14); z += H.dz) {
+      const v = vOfZRows(L.maps.rows, z), jr = Math.floor((v - L.v0) / L.h); if (jr < 0 || jr >= L.Ht) continue;
+      const { i } = rowAtV(L.maps, v), row = L.maps.rows[i], c = centerAt(H, z), pts = [];
+      for (let k = 0; k < row.U.length - 1; k++) {
+        const ua = row.U[k], ub = row.U[k + 1], ia = Math.floor((ua - L.u0) / L.h), ib = Math.floor((ub - L.u0) / L.h); let s = 0, n = 0;
+        for (let q = Math.max(0, ia); q <= Math.min(L.W - 1, ib); q++) { s += L.solid[jr * L.W + q]; n++; }
+        const f = n ? s / n : 0; if (!f) continue;
+        const ph = (row.Phi[k] + row.Phi[k + 1]) / 2, R = radiusAt(H, ph, z) + off;
+        pts.push({ x: c[0] + R * Math.cos(ph), y: c[1] + R * Math.sin(ph), A: f * t * (ub - ua) });
+      }
+      const A = pts.reduce((s, p) => s + p.A, 0); if (A < 1) continue;
+      const xb = pts.reduce((s, p) => s + p.A * p.x, 0) / A, yb = pts.reduce((s, p) => s + p.A * p.y, 0) / A;
+      let Iy = 0, Ix = 0, cxm = 0, cym = 0; for (const p of pts) { Iy += p.A * (p.x - xb) ** 2; Ix += p.A * (p.y - yb) ** 2; cxm = Math.max(cxm, Math.abs(p.x - xb)); cym = Math.max(cym, Math.abs(p.y - yb)); }
+      const sig = Math.max(M * (cxm + t / 2) / Iy, 0.6 * M * (cym + t / 2) / Ix), fos = allow / sig, bend = M * 40 / (mat.E * Iy) / DEG;
+      if (!worst || fos < worst.fos) worst = { z, fos, sigma: sig, bend, I: Iy };
+    }
+    return worst || { z: 0, fos: 0, sigma: Infinity, bend: Infinity, I: 0 };
+  }
+
+  /* ---------- meshes ---------- */
+  /* Closed mesh of the flat part from the signed distance grid: marching squares, top and bottom faces and side walls. */
+  function flatMesh(L, t, hm) {
+    const { h, W, Ht, u0, v0, sd } = L, sample = (u, v) => { const x = (u - u0) / h - 0.5, y = (v - v0) / h - 0.5, i = clamp(Math.floor(x), 0, W - 2), j = clamp(Math.floor(y), 0, Ht - 2), a = clamp(x - i, 0, 1), b = clamp(y - j, 0, 1);
+      return lerp(lerp(sd[j * W + i], sd[j * W + i + 1], a), lerp(sd[(j + 1) * W + i], sd[(j + 1) * W + i + 1], a), b); };
+    const nx = Math.floor(W * h / hm), ny = Math.floor(Ht * h / hm), F = new Float32Array((nx + 1) * (ny + 1));
+    for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) { const val = sample(u0 + i * hm, v0 + j * hm); F[j * (nx + 1) + i] = i === 0 || j === 0 || i === nx || j === ny ? Math.min(val, -0.01) : (Math.abs(val) < 0.02 ? (val < 0 ? -0.02 : 0.02) : val); }
+    const pos = [], uv = [], idx = [], corner = new Int32Array((nx + 1) * (ny + 1)).fill(-1), eh = new Int32Array(nx * (ny + 1)).fill(-1), ev = new Int32Array((nx + 1) * ny).fill(-1);
+    const vert = (u, v) => { const n = pos.length / 6; pos.push(u, v, 0, u, v, t); return n; }; /* each 2D point makes a bottom (2n) and top (2n+1) vertex */
+    const C = (i, j) => { const k = j * (nx + 1) + i; if (corner[k] < 0) corner[k] = vert(u0 + i * hm, v0 + j * hm); return corner[k]; };
+    const EH = (i, j) => { const k = j * nx + i; if (eh[k] < 0) { const a = F[j * (nx + 1) + i], b = F[j * (nx + 1) + i + 1], s = a / (a - b); eh[k] = vert(u0 + (i + s) * hm, v0 + j * hm); } return eh[k]; };
+    const EV = (i, j) => { const k = j * (nx + 1) + i; if (ev[k] < 0) { const a = F[j * (nx + 1) + i], b = F[(j + 1) * (nx + 1) + i], s = a / (a - b); ev[k] = vert(u0 + i * hm, v0 + (j + s) * hm); } return ev[k]; };
+    const face = poly => { for (let k = 1; k < poly.length - 1; k++) { idx.push(2 * poly[0], 2 * poly[k + 1], 2 * poly[k]); idx.push(2 * poly[0] + 1, 2 * poly[k] + 1, 2 * poly[k + 1] + 1); } };
+    const wall = (a, b) => { idx.push(2 * a, 2 * b, 2 * b + 1, 2 * a, 2 * b + 1, 2 * a + 1); }; /* solid on the left of a→b, seen from above */
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const f = [F[j * (nx + 1) + i], F[j * (nx + 1) + i + 1], F[(j + 1) * (nx + 1) + i + 1], F[(j + 1) * (nx + 1) + i]], ins = f.map(x => x > 0);
+      const nIn = ins.filter(Boolean).length; if (!nIn) continue;
+      const cs = [() => C(i, j), () => C(i + 1, j), () => C(i + 1, j + 1), () => C(i, j + 1)], es = [() => EH(i, j), () => EV(i + 1, j), () => EH(i, j + 1), () => EV(i, j)];
+      if (nIn === 4) { face([cs[0](), cs[1](), cs[2](), cs[3]()]); continue; }
+      const saddle = nIn === 2 && ins[0] === ins[2];
+      if (saddle && (f[0] + f[1] + f[2] + f[3]) / 4 > 0) { /* joined saddle: one hexagon */
+        const p = [];
+        for (let k = 0; k < 4; k++) { if (ins[k]) p.push(cs[k]()); p.push(es[k]()); }
+        face(p); for (let k = 0; k < 4; k++) if (ins[k] && !ins[(k + 1) % 4]) wall(es[k](), es[(k + 1) % 4]());
+        continue;
+      }
+      /* walk around the cell; each run of inside corners is one polygon */
+      for (let s0 = 0; s0 < 4; s0++) {
+        if (!ins[s0] || ins[(s0 + 3) % 4]) continue; const p = [es[(s0 + 3) % 4]()]; let k = s0;
+        while (ins[k]) { p.push(cs[k]()); k = (k + 1) % 4; if (k === s0) break; }
+        const eOut = es[(k + 3) % 4](); p.push(eOut); face(p); wall(eOut, p[0]);
+      }
+    }
+    return { pos: new Float32Array(pos), idx: new Uint32Array(idx) };
+  }
+  /* outline paths of the flat part for a 1:1 paper template */
+  function contours(L) {
+    const { h, W, Ht, u0, v0, sd } = L, segs = [];
+    const at = (i, j) => sd[j * W + i], pt = (i, j, di, dj) => { const a = at(i, j), b = at(i + di, j + dj), s = a / (a - b); return [u0 + (i + 0.5 + di * s) * h, v0 + (j + 0.5 + dj * s) * h]; };
+    for (let j = 0; j < Ht - 1; j++) for (let i = 0; i < W - 1; i++) {
+      const c = [at(i, j) > 0, at(i + 1, j) > 0, at(i + 1, j + 1) > 0, at(i, j + 1) > 0], e = [];
+      if (c[0] !== c[1]) e.push(pt(i, j, 1, 0)); if (c[1] !== c[2]) e.push(pt(i + 1, j, 0, 1)); if (c[3] !== c[2]) e.push(pt(i, j + 1, 1, 0)); if (c[0] !== c[3]) e.push(pt(i, j, 0, 1));
+      if (e.length === 2) segs.push(e); else if (e.length === 4) segs.push([e[0], e[1]], [e[2], e[3]]);
+    }
+    return segs;
+  }
+  /* smallest-footprint turn of the flat part, and whether it fits a square bed */
+  function bedFit(L, bed) {
+    const pts = []; for (let j = 1; j < L.Ht - 1; j += 2) for (let i = 1; i < L.W - 1; i += 2) { const k = j * L.W + i; if (L.solid[k] && (!L.solid[k - 2] || !L.solid[k + 2] || !L.solid[k - 2 * L.W] || !L.solid[k + 2 * L.W])) pts.push([L.u0 + i * L.h, L.v0 + j * L.h]); }
+    let best = null;
+    for (let a = 0; a < 180; a += 2) { const c = Math.cos(a * DEG), s = Math.sin(a * DEG); let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+      for (const [u, v] of pts) { const x = c * u - s * v, y = s * u + c * v; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+      const w = x1 - x0, hh = y1 - y0, m = Math.max(w, hh); if (!best || m < best.m) best = { a, w, h: hh, m, x0, y0 }; }
+    best.fits = best.w <= bed - 10 && best.h <= bed - 10; return best;
+  }
+
+  /* ---------- the whole design ---------- */
+  function design(H, params) {
+    const P = Object.assign({}, DEFAULTS, params), mat = MATERIALS[P.material], t0 = Date.now(), tries = [];
+    let ribScale = 1, L = null, pick = null;
+    for (let round = 0; round < 4 && !pick; round++) {
+      const vent = round === 3 ? 'solid' : P.vent; L = layout(H, Object.assign({}, P, { vent }), 3, ribScale);
+      for (let t = P.tMin; t <= P.tMax + 1e-6; t += 0.25) { const s = strength(H, P, L, t); tries.push({ t, ribScale, vent, fos: s.fos }); if (s.fos >= P.fos && s.bend <= P.maxBend) { pick = { t, s, vent }; break; } }
+      if (!pick) ribScale *= 1.35;
+    }
+    const pass = !!pick; if (!pick) { const t = P.tMax; pick = { t, s: strength(H, P, L, t), vent: 'solid' }; }
+    const t = pick.t; L = layout(H, Object.assign({}, P, { vent: pick.vent }), t, ribScale);
+    const s = strength(H, P, L, t), flat = flatMesh(L, t, 0.6), preview = flatMesh(L, t, 1.4), fit = bedFit(L, P.bed);
+    const massG = L.area * t * mat.rho, warnings = H.warnings.concat(L.warnings);
+    if (!fit.fits) warnings.push(`The flat part is ${fit.w.toFixed(0)} by ${fit.h.toFixed(0)} mm, which does not fit a ${P.bed} mm bed. Shorten the forearm piece or use a larger printer.`);
+    if (!mat.onSkin) warnings.push(`${mat.name} softens at ${mat.formC[0]} to ${mat.formC[1]} °C, which is too hot to form against skin. Form it over a thick barrier, or choose PLA.`);
+    return { P, material: mat, t, ribScale, vent: pick.vent, pass: pass && s.fos >= P.fos, check: s, layout: L, flat, preview, fit, massG, warnings, tries, seconds: (Date.now() - t0) / 1000,
+      size: { w: fit.w, h: fit.h }, openFrac: L.openFrac };
+  }
+  /* flat part as printed: turned to fit the bed and moved to the origin */
+  function printMesh(D) {
+    const c = Math.cos(D.fit.a * DEG), s = Math.sin(D.fit.a * DEG), p = D.flat.pos, out = new Float32Array(p.length);
+    for (let i = 0; i < p.length; i += 3) { const u = p[i], v = p[i + 1]; out[i] = c * u - s * v - D.fit.x0; out[i + 1] = s * u + c * v - D.fit.y0; out[i + 2] = p[i + 2]; }
+    return { pos: out, idx: D.flat.idx };
+  }
+  function templateSVG(D, note) {
+    const c = Math.cos(D.fit.a * DEG), s = Math.sin(D.fit.a * DEG), m = 12, tr = ([u, v]) => [c * u - s * v - D.fit.x0 + m, D.fit.h - (s * u + c * v - D.fit.y0) + m];
+    const W = D.fit.w + 2 * m, Hh = D.fit.h + 2 * m + 26, d = contours(D.layout).map(([a, b]) => { const p = tr(a), q = tr(b); return `M${p[0].toFixed(2)} ${p[1].toFixed(2)}L${q[0].toFixed(2)} ${q[1].toFixed(2)}`; }).join('');
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${W.toFixed(1)}mm" height="${Hh.toFixed(1)}mm" viewBox="0 0 ${W.toFixed(1)} ${Hh.toFixed(1)}">
+<path d="${d}" fill="none" stroke="#000" stroke-width="0.3"/>
+<path d="M${m} ${(D.fit.h + 2 * m + 12).toFixed(1)}h100" stroke="#000" stroke-width="0.6"/><text x="${m}" y="${(D.fit.h + 2 * m + 20).toFixed(1)}" font-size="4" font-family="sans-serif">100 mm. Print at 100% scale and measure this line. ${note || ''}</text>
+</svg>`;
+  }
+
+  /* ---------- example hand, stored the way a phone app exports: metres, Y up, resting on a table ---------- */
+  function demoScan() {
+    const pos = [], idx = [], ell = (a, b, th) => 1 / Math.sqrt((Math.cos(th) / b) ** 2 + (Math.sin(th) / a) ** 2);
+    const armR = (th, z) => { /* x volar (thickness b), y across (width a) */
+      const f = smooth(-250, 0, z), a = lerp(40, 29.5, f), b = lerp(33, 19, f), hp = smooth(4, 34, z), ap = 43, bp = 15.5 + 3 * Math.exp(-(((th - 1.2) / 0.7) ** 2));
+      let r = lerp(ell(a, b, th), ell(ap, bp, th), hp); r += 4 * Math.exp(-((wrap(th - PI) / 0.5) ** 2)) * smooth(-200, -40, z) * (1 - hp);
+      return r * (z > 92 ? 1 - smooth(92, 104, z) * 0.35 : 1);
+    };
+    const grid = (nu, nv, f) => { const b = pos.length / 3; for (let j = 0; j <= nv; j++) for (let i = 0; i <= nu; i++) pos.push(...f(i / nu, j / nv)); for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) { const a = b + j * (nu + 1) + i, c = a + nu + 1; idx.push(a, a + 1, c, a + 1, c + 1, c); } };
+    grid(180, 400, (u, v) => { const th = u * TAU - PI, z = lerp(-265, 104, v), r = armR(th, z); return [r * Math.cos(th), r * Math.sin(th), z]; });
+    const capsule = (A, B, r) => { const ax = norm(sub(B, A)), [p, q] = basisFor(ax), L = Math.hypot(...sub(B, A));
+      grid(32, 40, (u, v) => { const th = u * TAU, s = lerp(-r, L + r, v), rr = s < 0 ? Math.sqrt(Math.max(0, r * r - s * s)) : s > L ? Math.sqrt(Math.max(0, r * r - (s - L) ** 2)) : r;
+        return [0, 1, 2].map(k => A[k] + ax[k] * clamp(s, -r, L + r) + rr * (Math.cos(th) * p[k] + Math.sin(th) * q[k])); }); };
+    capsule([6, 26, 14], [26, 52, 70], 11.5);
+    for (let f = 0; f < 4; f++) capsule([0, lerp(-30, 28, f / 3), 100], [2, lerp(-32, 31, f / 3), 172 - Math.abs(f - 1.4) * 14], 8.6);
+    /* lay it palm-down on a table: arm frame (x volar, y, z) to world (metres, Y up) */
+    const out = [];
+    for (let i = 0; i < pos.length; i += 3) { const x = pos[i], y = pos[i + 1], z = pos[i + 2]; out.push((z * 0.94 + y * 0.34) / 1000, (-x + 40) / 1000, (z * 0.34 - y * 0.94) / 1000); }
+    const b = out.length / 3, n = 70; for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) out.push(lerp(-0.32, 0.26, i / n), 0.0055, lerp(-0.25, 0.25, j / n));
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const a = b + j * (n + 1) + i, c = a + n + 1; idx.push(a, c, a + 1, a + 1, c, c + 1); }
+    return { pos: new Float32Array(out), idx: new Uint32Array(idx) };
+  }
+
+  function toSTL(m, title) {
+    const n = m.idx.length / 3, b = new ArrayBuffer(84 + n * 50), dv = new DataView(b), t = new TextEncoder().encode(title.slice(0, 79)); new Uint8Array(b).set(t, 0); dv.setUint32(80, n, true); let o = 84;
+    for (let i = 0; i < m.idx.length; i += 3, o += 50) {
+      const A = m.idx[i] * 3, B = m.idx[i + 1] * 3, C = m.idx[i + 2] * 3, p = m.pos, nr = norm(cross([p[B] - p[A], p[B + 1] - p[A + 1], p[B + 2] - p[A + 2]], [p[C] - p[A], p[C + 1] - p[A + 1], p[C + 2] - p[A + 2]]));
+      for (let c = 0; c < 3; c++) { dv.setFloat32(o + c * 4, nr[c], true); dv.setFloat32(o + 12 + c * 4, p[A + c], true); dv.setFloat32(o + 24 + c * 4, p[B + c], true); dv.setFloat32(o + 36 + c * 4, p[C + c], true); }
+    }
+    return new Uint8Array(b);
+  }
+  const CRC = (() => { const t = new Int32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c; } return t; })();
+  const crc32 = u => { let c = -1; for (let i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; };
+  function zip(files) {
+    const enc = new TextEncoder(), chunks = [], central = []; let off = 0;
+    const hdr = (sig, f, cen) => { const n = enc.encode(f.name), b = new DataView(new ArrayBuffer((cen ? 46 : 30) + n.length)); let p = 0; const w16 = v => { b.setUint16(p, v, true); p += 2; }, w32 = v => { b.setUint32(p, v >>> 0, true); p += 4; }; w32(sig); if (cen) w16(20); w16(20); w16(0x0800); w16(0); w16(0); w16(0x21); w32(f.crc); w32(f.size); w32(f.size); w16(n.length); w16(0); if (cen) { w16(0); w16(0); w16(0); w32(0); w32(f.off); } new Uint8Array(b.buffer).set(n, p); return new Uint8Array(b.buffer); };
+    for (const x of files) { const data = typeof x.data === 'string' ? enc.encode(x.data) : x.data, f = { name: x.name, crc: crc32(data), size: data.length, off }, h = hdr(0x04034b50, f, false); chunks.push(h, data); off += h.length + data.length; central.push(hdr(0x02014b50, f, true)); }
+    const cs = central.reduce((a, c) => a + c.length, 0), e = new DataView(new ArrayBuffer(22)); e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, cs, true); e.setUint32(16, off, true);
+    return new Blob([...chunks, ...central, new Uint8Array(e.buffer)], { type: 'application/zip' });
+  }
+
+  const api = { MATERIALS, LOADS, DEFAULTS, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ReformEngine = api;
+})(typeof self !== 'undefined' ? self : this);
