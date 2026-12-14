@@ -13,9 +13,9 @@ Turns a phone scan of your hand and forearm into a wrist splint that prints flat
 
 ## Print time
 
-By default every splint is designed to print in under 45 minutes. The vents are large openings with few edges, the part is as thin as the bending check allows (2 mm at the least), and if that is still too slow the forearm piece is shortened, 10 mm at a time, down to 100 mm. You can turn the limit off.
+By default every splint is designed to print in under 45 minutes, as one solid piece with no part narrower than 8 mm. It wraps 60% of the way around at the wrist, where it has to grip, tapering to 50% at the elbow end, and is as thin as the bending check allows (2 mm at the least). If a design would still take too long, the forearm piece is shortened 10 mm at a time, down to 100 mm. You can turn the limit off, or add ventilation holes.
 
-The estimate is for a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the **0.28mm Extra Draft @BBL X1C** process with **6 top and 6 bottom shell layers** so the part prints solid. It was fitted to 15 Bambu Studio slices and matches them to within 1.5 minutes. The example hand and a real scan both slice to 38.9 minutes. Bambu Studio's time leaves out the printer's warm-up and bed levelling.
+The estimate is for a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the **0.28mm Extra Draft @BBL X1C** process with **6 top and 6 bottom shell layers** so the part prints solid. It was fitted to 21 Bambu Studio slices and matches them to within 1.7 minutes. A real scan slices to 41.1 minutes and the example hand to 42.3. Bambu Studio's time leaves out the printer's warm-up and bed levelling.
 
 ## Run it on your own computer
 

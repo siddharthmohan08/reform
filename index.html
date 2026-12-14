@@ -171,7 +171,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px rgba(
 .bed.over .plate{stroke:var(--bad)}
 .bed .grid{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
 .bed .part{fill:none;stroke:var(--accent);stroke-width:1;vector-effect:non-scaling-stroke}
-.bed figcaption{margin-top:8px;font-size:12px;color:var(--muted);display:flex;justify-content:space-between;gap:8px}
+.bed figcaption{margin-top:8px;font-size:12px;color:var(--muted);display:grid;gap:1px}
 .bed figcaption b{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
 .bed.over figcaption span{color:var(--bad)}
 
@@ -242,7 +242,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px rgba(
       <div class="group">
         <div class="f"><span class="l">Material</span><div class="seg" data-k="material" data-g="params"><button data-v="pla">PLA</button><button data-v="pcl">PCL</button><button data-v="petg">PETG</button></div></div>
         <div class="f"><span class="l">Use</span><div class="seg" data-k="activity" data-g="params"><button data-v="light">Light</button><button data-v="daily">Daily</button><button data-v="heavy">Heavy</button></div></div>
-        <div class="f"><span class="l">Vents</span><div class="seg" data-k="vent" data-g="params"><button data-v="large">Large</button><button data-v="small">Small</button><button data-v="solid">None</button></div></div>
+        <div class="f"><span class="l">Vents</span><div class="seg" data-k="vent" data-g="params"><button data-v="solid">None</button><button data-v="holes">Holes</button></div></div>
         <div class="f"><span class="l">Thumb</span><div class="seg" data-k="thumb" data-g="params"><button data-v="cutout">Cutout</button><button data-v="hole">Hole</button><button data-v="none">None</button></div><p class="hint" id="thumbHint"></p></div>
         <div class="f"><span class="l">Opening</span><div class="seg" data-k="opening" data-g="params"><button data-v="dorsal">Back</button><button data-v="ulnar">Side</button></div></div>
       </div>
@@ -251,7 +251,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px rgba(
         <div data-sl="forearm" data-g="params" data-min="60" data-max="220" data-step="5" data-unit="mm" data-l="Forearm length"></div>
         <div data-sl="palm" data-g="params" data-min="20" data-max="80" data-step="2" data-unit="mm" data-l="Palm length"></div>
         <div data-sl="dorsal" data-g="params" data-min="10" data-max="60" data-step="2" data-unit="mm" data-l="Back of hand"></div>
-        <div data-sl="cover" data-g="params" data-min="0.6" data-max="0.95" data-step="0.01" data-unit="%" data-pct data-l="Wrap around"></div>
+        <div data-sl="cover" data-g="params" data-min="0.45" data-max="0.9" data-step="0.01" data-unit="%" data-pct data-l="Wrap at the wrist"></div>
         <div data-sl="gap" data-g="params" data-min="0.5" data-max="4" data-step="0.25" data-unit="mm" data-l="Comfort gap"></div>
         <div data-sl="swelling" data-g="params" data-min="0" data-max="4" data-step="0.25" data-unit="mm" data-l="Room for swelling"></div>
       </div>
@@ -331,12 +331,12 @@ const ACT = { light: 'light', daily: 'daily', heavy: 'heavy' };
 const S = {
   step: 'scan', have: false, designed: false, formedOnce: false,
   fit: { side: 'right', tape: null, crease: 0, rot: 0, thumbRot: 0, thumbZ: 0, flip: false },
-  params: { side: 'right', material: 'pla', activity: 'daily', forearm: 120, palm: 50, dorsal: 28, cover: 0.8, opening: 'dorsal', vent: 'large', thumb: 'cutout', gap: 1.5, swelling: 0, bed: 256, printLimit: 45 },
+  params: { side: 'right', material: 'pla', activity: 'daily', forearm: 120, palm: 50, dorsal: 28, cover: 0.6, opening: 'dorsal', vent: 'solid', thumb: 'cutout', gap: 1.5, swelling: 0, bed: 256, printLimit: 45 },
   seq: 0, done: 0, info: null, D: null, s: 1, temp: 0, want: null
 };
 
 /* ---------------- worker ---------------- */
-const VER = '5'; /* bump when engine.js or worker.js change, so browsers fetch the new copies */
+const VER = '6'; /* bump when engine.js or worker.js change, so browsers fetch the new copies */
 let W = null; const queue = [];
 function startWorker() {
   if (location.protocol !== 'file:') {

@@ -26,17 +26,17 @@
   const LOADS = { light: 1500, daily: 3000, heavy: 5000 };
   const DEFAULTS = {
     side: 'right', material: 'pla', activity: 'daily', fos: 2, gap: 1.5, swelling: 0,
-    forearm: 120, palm: 50, dorsal: 28, cover: 0.8, opening: 'dorsal', vent: 'large', thumb: 'cutout',
+    forearm: 120, palm: 50, dorsal: 28, cover: 0.6, taper: 0.1, minWidth: 8, opening: 'dorsal', vent: 'solid', thumb: 'cutout',
     tMin: 2, tMax: 4.5, bed: 256, maxBend: 2.5, printLimit: 45
   };
   /* vent patterns: spacing of the openings and the width of the ribs between them, mm */
-  const VENTS = { large: { cell: 44, rib: 5 }, small: { cell: 20, rib: 3.2 }, solid: { cell: 0, rib: 0 } };
-  const VENT_ALIAS = { organic: 'small', open: 'large' };
+  const VENTS = { holes: { cell: 24, rib: 11 }, solid: { cell: 0, rib: 0 } };
+  const VENT_ALIAS = { organic: 'holes', open: 'holes', large: 'holes', small: 'holes' };
   /* Print time on a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the
      "0.28mm Extra Draft @BBL X1C" process with 6 top and 6 bottom shell layers, so the part prints solid.
-     Fitted to 15 slices in Bambu Studio of splints from 2 to 2.5 mm thick and 23 to 92 g, to within 1.5 minutes. */
+     Fitted to 21 slices in Bambu Studio of splints from 2 to 2.5 mm thick and 23 to 92 g, solid and vented, to within 1.7 minutes. */
   const PRINT = { printer: 'Bambu Lab X1 Carbon, 0.4 mm nozzle', machine: 'Bambu Lab X1 Carbon', nozzle: '0.4 mm', process: '0.28mm Extra Draft @BBL X1C', shells: 6, filament: 'Bambu PLA Basic',
-    layer0: 0.2, layer: 0.28, k: [9.304, -1.0, 8.357, 8.799, 1.474] };
+    layer0: 0.2, layer: 0.28, k: [4.076, 0.555, 8.13, 10.808, 0.921] };
   function printMinutes(L, t) {
     const k = PRINT.k, n = 1 + Math.round((t - PRINT.layer0) / PRINT.layer);
     return k[0] + k[1] * L.area / 1e4 + k[2] * L.area * t / 1e4 + k[3] * L.perim * n / 1e4 + k[4] * L.loops * n / 100;
@@ -488,7 +488,8 @@
     const zTop = wantLoop ? Math.min(hiZ, Math.max(zB, zc1 + 16)) : zB;
     const maps = buildMaps(H, P, t, zA - 14, zTop + 14); maps.t = t;
     const vP = vOfZRows(maps.rows, zA), vD = vOfZRows(maps.rows, zB), vDo = vOfZRows(maps.rows, Math.min(zDors, zB)), vTop = vOfZRows(maps.rows, zTop);
-    const halfAt = v => { const { i, t: f } = rowAtV(maps, v); return P.cover * lerp(maps.rows[i].C, maps.rows[Math.min(maps.rows.length - 1, i + 1)].C, f) / 2; };
+    const coverAt = z => P.cover - (P.taper || 0) * smooth(-35, Math.min(-45, zA + 10), z);
+    const halfAt = v => { const { i, t: f } = rowAtV(maps, v), r0 = maps.rows[i], r1 = maps.rows[Math.min(maps.rows.length - 1, i + 1)]; return coverAt(lerp(r0.z, r1.z, f)) * lerp(r0.C, r1.C, f) / 2; };
     let hu = 0; for (const r of maps.rows) hu = Math.max(hu, P.cover * r.C / 2);
     const u0 = -hu - 12, v0 = vP - 12, W = Math.ceil((2 * hu + 24) / h), Ht = Math.ceil((Math.max(vD, vTop) - vP + 24) / h), N = W * Ht;
     const U = i => u0 + (i + 0.5) * h, Vv = j => v0 + (j + 0.5) * h;
@@ -537,15 +538,15 @@
     else if (P.thumb === 'hole' && tight) warnings.push('There is no room for material around the thumb on this side, so the thumb hole opens to the edge as a cutout.');
     if (notch) for (let i = 0; i < W; i++) { let on = false; for (let j = 0; j < Ht; j++) { if (T[j * W + i]) on = true; else if (on) T[j * W + i] = 1; } }
     const thumbClear = Math.abs(ut) < halfD - 4;
-    if (!thumbClear && needOpening) warnings.push('The thumb sits near the opening, so the thumb hole opens into the edge.');
+    if (!thumbClear && needOpening && P.thumb === 'hole' && !loopBlocked && !tight) warnings.push('The thumb sits near the opening, so the thumb hole opens into the edge.');
 
     /* strap slots: three straps across the opening, kept clear of the thumb hole */
     const Sl = new Uint8Array(N), slots = [], Td = dilate(T, 8, W, Ht, h);
-    const zs = [zA + 20, (zA + 20 + Math.min(-14, zB)) / 2, Math.min(-14, zB - 10)];
+    const zs = [zA + 26, (zA + 26 + Math.min(-14, zB)) / 2, Math.min(-14, zB - 10)];
     for (const z of zs) {
       const v = vOfZRows(maps.rows, z), hw = halfAt(v);
       for (const sg of [-1, 1]) {
-        const us = sg * (hw - 9), ic = Math.floor((us - u0) / h), jc = Math.floor((v - v0) / h); if (ic < 0 || ic >= W || jc < 0 || jc >= Ht || Td[jc * W + ic] || !O[jc * W + ic]) continue;
+        const us = sg * (hw - 12.5), ic = Math.floor((us - u0) / h), jc = Math.floor((v - v0) / h); if (ic < 0 || ic >= W || jc < 0 || jc >= Ht || Td[jc * W + ic] || !O[jc * W + ic]) continue;
         slots.push({ u: us, v, z });
         for (let j = Math.max(0, jc - 30); j < Math.min(Ht, jc + 30); j++) for (let i = Math.max(0, ic - 8); i < Math.min(W, ic + 8); i++) if (Math.abs(U(i) - us) <= 2.2 && Math.abs(Vv(j) - v) <= 13.5) Sl[j * W + i] = 1;
       }
@@ -555,7 +556,7 @@
     /* openings: rounded cells between organic ribs, smaller and with heavier ribs around the wrist where bending is greatest */
     let Vh = new Uint8Array(N);
     if (P.vent !== 'solid') {
-      const VP = VENTS[VENT_ALIAS[P.vent] || P.vent] || VENTS.large, base = P.cell || VP.cell, R = rng(11);
+      const VP = VENTS[VENT_ALIAS[P.vent] || P.vent] || VENTS.holes, base = P.cell || VP.cell, R = rng(11);
       const sp = (u, v) => base * (1 - 0.28 * Math.exp(-((v / 32) ** 2))) * (1 - 0.15 * Math.exp(-(((u - ut) ** 2 + (v - vt) ** 2) / 900)));
       const seeds = poisson(u0, v0, u0 + W * h, v0 + Ht * h, sp, R), cs = 10, gw = Math.ceil(W * h / cs) + 1, gh = Math.ceil(Ht * h / cs) + 1, G = Array.from({ length: gw * gh }, () => []);
       for (const p of seeds) G[Math.floor((p[1] - v0) / cs) * gw + Math.floor((p[0] - u0) / cs)].push(p);
@@ -572,7 +573,7 @@
       Vh = openM(Vh, 2.4, W, Ht, h);
     }
     let Sd = new Uint8Array(N); for (let i = 0; i < N; i++) Sd[i] = O[i] && !T[i] && !Sl[i] && !Vh[i] ? 1 : 0;
-    Sd = openM(Sd, 1.1, W, Ht, h);
+    Sd = openM(Sd, Math.max(1.1, (P.minWidth || 0) / 2), W, Ht, h);
     { /* keep the one main piece */
       const lab = new Int32Array(N).fill(-1); let bestL = -1, bestC = 0, L = 0;
       for (let s0 = 0; s0 < N; s0++) { if (!Sd[s0] || lab[s0] >= 0) continue; const st = [s0]; lab[s0] = L; let c = 0;
@@ -674,7 +675,7 @@
   /* ---------- the whole design ---------- */
   function design(H, params) {
     const P0 = Object.assign({}, DEFAULTS, params), mat = MATERIALS[P0.material], t0 = Date.now();
-    P0.vent = VENT_ALIAS[P0.vent] || (VENTS[P0.vent] ? P0.vent : 'large');
+    P0.vent = VENT_ALIAS[P0.vent] || (VENTS[P0.vent] ? P0.vent : 'solid');
     /* thinnest part that passes the bending check, with heavier ribs (or no vents) if it has to */
     const attempt = P => {
       const tries = []; let ribScale = 1, L = null, pick = null;
@@ -697,7 +698,7 @@
     const { P, L, t, s } = A, flat = flatMesh(L, t, 0.6), preview = flatMesh(L, t, 1.4), fit = bedFit(L, P.bed);
     const massG = L.area * t * mat.rho, warnings = H.warnings.concat(L.warnings);
     if (P.forearm < asked) warnings.push(`To print in ${P0.printLimit} minutes the forearm piece is ${P.forearm} mm instead of ${asked} mm. Turn off the time limit to keep it longer.`);
-    if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. Large vents print fastest.`);
+    if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
     if (!fit.fits) warnings.push(`The flat part is ${fit.w.toFixed(0)} by ${fit.h.toFixed(0)} mm, which does not fit a ${P.bed} mm bed. Shorten the forearm piece or use a larger printer.`);
     if (!mat.onSkin) warnings.push(`${mat.name} softens at ${mat.formC[0]} to ${mat.formC[1]} °C, which is too hot to form against skin. Form it over a thick barrier, or choose PLA.`);
     return { P, material: mat, t, ribScale: A.ribScale, vent: A.vent, pass: A.pass, check: s, layout: L, flat, preview, fit, massG, warnings, tries: A.tries, seconds: (Date.now() - t0) / 1000,
