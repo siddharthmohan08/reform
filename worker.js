@@ -54,7 +54,7 @@
     return {
       pass: D.pass, t: D.t, tMin: D.P.tMin, tMax: D.P.tMax, activity: D.P.activity, massG: D.massG, fitA: { a: D.fit.a, x0: D.fit.x0, y0: D.fit.y0 }, fos: D.check.fos, bend: D.check.bend, atZ: D.check.z, size: D.size, fits: D.fit.fits, bed: D.P.bed,
       openFrac: D.openFrac, vent: D.vent, ribScale: D.ribScale, warnings: D.warnings, seconds: D.seconds, slots: D.layout.slots.length, notch: D.layout.thumb.notch,
-      material: { name: m.name, formC: m.formC, onSkin: m.onSkin, rho: m.rho }, volume: D.layout.area * D.t,
+      material: { name: m.name, formC: m.formC, onSkin: m.onSkin, rho: m.rho }, volume: D.layout.area * D.t, printMin: D.printMin, print: { printer: D.print.printer, machine: D.print.machine, nozzle: D.print.nozzle, process: D.print.process, shells: D.print.shells, filament: D.print.filament }, printLimit: D.P.printLimit, forearm: D.P.forearm, forearmAsked: D.forearmAsked,
       mesh: { pos: pv.pos, idx: pv.idx, formed, wrap, radius, thA, x0, zLo: D.layout.zA, zHi: D.layout.zB, umax, table: { tab, tabN, u0: tu0, v0: tv0, nu, nv, d: dg }, surf }, path, thumbMode: D.layout.thumb.mode
     };
   }
@@ -73,6 +73,8 @@ The design
   Material        ${m.name}
   Thickness       ${D.t.toFixed(2)} mm
   Mass            ${D.massG.toFixed(0)} g
+  Print time      about ${Math.round(D.printMin)} min (${D.print.printer})
+  Forearm piece   ${P.forearm} mm${P.forearm < D.forearmAsked ? ` (shortened from ${D.forearmAsked} mm to keep to the ${P.printLimit} minute limit)` : ''}
   Flat size       ${D.size.w.toFixed(0)} x ${D.size.h.toFixed(0)} mm
   Bending check   safety factor ${D.check.fos.toFixed(1)} at ${D.P.activity} use, ${D.pass ? 'passes' : 'DOES NOT PASS'}
   Wrist           ${st.H.wristCirc.toFixed(0)} mm around${st.H.scaled ? ' (from your tape measurement)' : ' (from the scan; enter a tape measurement to be sure of the scale)'}
@@ -83,7 +85,15 @@ The design
   The edges should leave a gap over the ${P.opening === 'dorsal' ? 'back of the hand and forearm' : 'little-finger side'} for the straps.
 
 2. Print it flat
-  ${m.name}, 100% infill (or at least 4 walls), 0.2 mm layers, no supports.
+  The print time above is for this setup in Bambu Studio:
+    Printer     ${D.print.printer}
+    Filament    ${D.print.filament}
+    Process     ${D.print.process}
+    Change      Strength > Top shell layers ${D.print.shells}, Bottom shell layers ${D.print.shells}
+                (so the whole part prints solid, with no sparse infill)
+    Supports    off
+  Other printers: 0.28 mm layers, 2 walls, ${D.print.shells} top and ${D.print.shells} bottom layers, no supports.
+  Bambu Studio's estimate leaves out the printer's warm-up and bed levelling, a few minutes more.
   Print it in the colour you like: it will be the outside of the splint.
 
 3. Form it
