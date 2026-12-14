@@ -24,9 +24,9 @@ It is a palm-side splint, shaped the way hand therapists make them:
 
 ## Bends, doesn't stretch
 
-Printed plastic is hard to stretch once it is soft, so the flat part is shaped to wrap your arm mostly by bending. reFORM takes the formed shell and finds the flat shape that needs the least stretch anywhere (as-rigid-as-possible flattening on a 4 mm grid). Where the side edges would still have to stretch or squeeze more than 5%, it cuts up to six relief cuts in from the edge, each ending in a round hole so it can't tear further. A cut either closes up as the side wraps, or opens into a V where the edge needs more room than the plastic has. Cuts are only kept if the wrist still passes the strength check and the part still prints in time.
+Printed plastic is hard to stretch once it is soft, so the flat part is shaped to wrap your arm mostly by bending. reFORM takes the formed shell and finds the flat shape that needs the least stretch anywhere (as-rigid-as-possible flattening on a 4 mm grid). Where the side edges would still have to stretch or squeeze more than 5%, it cuts up to six relief cuts in from the edge, each ending in a round hole so it can't tear further. A cut either closes up as the side wraps, or opens into a V where the edge needs more room than the plastic has. Each strap slot keeps a solid 9 mm ring that no cut or vent hole can reach, so a slot can never open to the edge. Cuts are only kept if the wrist still passes the strength check and the part still prints in time.
 
-On the test scan, 95% of the part needs less than 7% stretch, down from 21% with a plain unrolled pattern. The rest is where the arm curves two ways at once, such as muscle shapes along the forearm. Edge cuts can't remove that, so press those areas on while the plastic is hottest.
+On the test scan, 95% of the part needs about 7% stretch or less, down from 21% with a plain unrolled pattern. The rest is where the arm curves two ways at once, such as muscle shapes along the forearm. Edge cuts can't remove that, so press those areas on while the plastic is hottest.
 
 ## Print time
 

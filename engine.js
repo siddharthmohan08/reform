@@ -636,6 +636,8 @@
     }
     let Sd = new Uint8Array(N); for (let i = 0; i < N; i++) Sd[i] = O[i] && !T[i] && !Sl[i] && !Vh[i] ? 1 : 0;
     Sd = openM(Sd, Math.max(1.1, (P.minWidth || 0) / 2), W, Ht, h);
+    /* a solid ring round every strap slot, so no vent hole, trim or relief cut can open a slot to the edge */
+    const ring = dilate(Sl, keep, W, Ht, h); for (let i = 0; i < N; i++) { ring[i] = ring[i] && !Sl[i] && O[i] && !T[i] ? 1 : 0; if (ring[i]) Sd[i] = 1; }
     { /* keep the one main piece */
       const lab = new Int32Array(N).fill(-1); let bestL = -1, bestC = 0, L = 0;
       for (let s0 = 0; s0 < N; s0++) { if (!Sd[s0] || lab[s0] >= 0) continue; const st = [s0]; lab[s0] = L; let c = 0;
@@ -644,7 +646,7 @@
       for (let i = 0; i < N; i++) if (lab[i] !== bestL) Sd[i] = 0;
     }
     let outlineArea = 0; for (let i = 0; i < N; i++) outlineArea += O[i] && !T[i] ? 1 : 0; outlineArea *= h * h;
-    const L = { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, maps, outlineArea, slots, rh: ridgeH(P), thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt, cuts: [] };
+    const L = { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, maps, outlineArea, slots, ring, rh: ridgeH(P), thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt, cuts: [] };
     return finishSolid(L, P);
   }
   /* everything that follows from the solid map: the distance field for the mesh, the air-channel ridges, and what
@@ -681,7 +683,7 @@
      possible flattening of the formed shell, on a 4 mm grid), then cuts relief slits in from the side edges where
      the sheet would otherwise have to stretch or squash more than RELIEF.limit. A slit lets the material on either
      side fan apart (or close up) instead of stretching. Each slit ends in a round hole so it cannot tear on. */
-  const RELIEF = { limit: 0.05, maxCuts: 6, grid: 4, spacing: 20, depth: 0.4, maxDepth: 48, minDepth: 10, slit: 1.2, hole: 1.6, rounds: 2, iters: 18 };
+  const RELIEF = { limit: 0.05, maxCuts: 6, grid: 4, spacing: 20, depth: 0.4, maxDepth: 48, minDepth: 10, slit: 1.2, hole: 1.6, rounds: 4, iters: 18 };
   function develop(H, L, t, cuts) {
     const { W, Ht, h, u0, v0, solid } = L, step = Math.round(RELIEF.grid / h), cs = step * h, gw = Math.floor(W / step), gh = Math.floor(Ht / step);
     const on = new Uint8Array(gw * gh);
@@ -775,12 +777,18 @@
     const carve = (S, c, open) => {
       const v = v0 + c.J * cs, half = RELIEF.slit / 2, rr = RELIEF.hole, ut = u0 + c.tipI * cs, n = c.I1 - c.I0 + 1;
       const wAt = u => { const f = clamp((u - u0) / cs - c.I0, 0, n - 1), k = Math.floor(f), a = f - k, g = open ? lerp(open[Math.min(n - 1, k)], open[Math.min(n - 1, k + 1)], a) : 0; return Math.max(half, -g / 2 + half); };
-      const ua = c.side < 0 ? -1e9 : ut, ub = c.side < 0 ? ut : 1e9, reach = Math.max(rr, ...(open || [0]).map(g => -g / 2 + half)) + h;
+      const ua = c.side < 0 ? -1e9 : ut, ub = c.side < 0 ? ut : 1e9, reach = Math.max(rr, ...(open || [0]).map(g => -g / 2 + half)) + h; let blocked = 0;
       for (let j = Math.max(0, Math.floor((v - reach - v0) / h)); j <= Math.min(Ht - 1, Math.ceil((v + reach - v0) / h)); j++) for (let i = 0; i < W; i++) {
         const u = u0 + i * h, vv = v0 + j * h; if (!S[j * W + i]) continue;
-        if ((u >= ua && u <= ub && Math.abs(vv - v) <= wAt(u)) || Math.hypot(u - ut, vv - v) <= rr) S[j * W + i] = 0;
+        if ((u >= ua && u <= ub && Math.abs(vv - v) <= wAt(u)) || Math.hypot(u - ut, vv - v) <= rr) { if (L.ring[j * W + i]) blocked++; else S[j * W + i] = 0; }
       }
+      return blocked;
     };
+    /* is there slot-ring material within halfW of the cut's line, over its length? */
+    const ringNear = (c, halfW) => { const v = v0 + c.J * cs, ua = u0 + (c.side < 0 ? c.I0 - 3 : c.tipI) * cs - RELIEF.hole, ub = u0 + (c.side < 0 ? c.tipI : c.I1 + 3) * cs + RELIEF.hole;
+      for (let j = Math.max(0, Math.floor((v - halfW - v0) / h)); j <= Math.min(Ht - 1, Math.ceil((v + halfW - v0) / h)); j++) for (let i = Math.max(0, Math.floor((ua - u0) / h)); i <= Math.min(W - 1, Math.ceil((ub - u0) / h)); i++) if (L.ring[j * W + i]) return true;
+      return false; };
+    let estHalf = RELIEF.hole + 1;
     const fosWith = (list, opens) => { const S = base.slice(); list.forEach((c, k) => carve(S, c, opens && opens[k])); return strength(H, P, Object.assign({}, L, { solid: S }), t).fos; };
     const need = Math.min(P.fos, strength(H, P, L, t).fos);
     for (let round = 0; round < RELIEF.rounds; round++) {
@@ -803,15 +811,24 @@
         /* not next to another cut on the same side, not straight across from one on the other side, and only if the
            part is still strong enough with it */
         if (cuts.length >= RELIEF.maxCuts) break;
+        if (ringNear(c, estHalf)) continue;
         if (cuts.some(o => (o.side === c.side && Math.abs(o.J - c.J) < sp) || Math.abs(o.J - c.J) < 3)) continue;
         if (fosWith(cuts.concat([c])) < need) continue;
         cuts.push(c); added++;
       }
       if (!added) break;
       dv = develop(H, L, t, cuts);
+      /* a cut whose V would reach the solid ring round a strap slot can't open fully (the flat part would overlap
+         itself), so take it out and look again further from the slots */
+      let hit = false;
+      for (let k = cuts.length - 1; k >= 0; k--) if (carve(base.slice(), cuts[k], dv.open[k].g)) { estHalf = Math.max(estHalf, -dv.open[k].min / 2 + 2); cuts.splice(k, 1); hit = true; }
+      if (hit) dv = develop(H, L, t, cuts);
     }
     /* final shape: slits, with a V where the sides would overlap; drop cuts (least useful first) until it is strong enough */
     let opens = dv.open.map((o, k) => o.g);
+    /* a cut whose V would reach the solid ring round a strap slot can't open fully, so the flat part would overlap
+       itself there: drop it */
+    for (let k = cuts.length - 1; k >= 0; k--) if (carve(base.slice(), cuts[k], opens[k])) { cuts.splice(k, 1); dv = develop(H, L, t, cuts); opens = dv.open.map(o => o.g); k = cuts.length; }
     while (cuts.length && fosWith(cuts, opens) < need) { let worst = 0; cuts.forEach((c, k) => { if (c.score < cuts[worst].score) worst = k; }); cuts.splice(worst, 1); dv = develop(H, L, t, cuts); opens = dv.open.map(o => o.g); }
     if (cuts.length) {
       const S = base.slice(); cuts.forEach((c, k) => { carve(S, c, opens[k]); const v = v0 + c.J * cs; c.u = u0 + c.tipI * cs; c.v = v; c.z = L.maps.rows[rowAtV(L.maps, v).i].z; c.vee = Math.max(0, -Math.min(0, ...opens[k])); });
@@ -969,10 +986,11 @@
     const massG = (L.area * t + ridgeVol) * mat.rho, warnings = H.warnings.concat(L.warnings);
     if (A.t < tAsked - 1e-6) warnings.push(`To print in ${P0.printLimit} minutes the part is ${A.t.toFixed(1)} mm thick instead of ${tAsked.toFixed(1)} mm. In ${mat.name.split(',')[0]} that is still as stiff as the 3.2 mm plastic hand therapists use. Turn off the time limit for ${tAsked.toFixed(1)} mm.`);
     if (P.forearm < asked) warnings.push(`To print in ${P0.printLimit} minutes the forearm piece is ${P.forearm} mm instead of ${asked} mm. Turn off the time limit to keep it longer.`);
-    if (A.mins > want && L.rh) {
+    const over = P0.printLimit && A.mins > P0.printLimit;
+    if (over && L.rh) {
       const add = A.mins - printMinutes({ area: L.area, perim: L.perim, loops: L.loops }, t, mat);
       warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit. The air channels add about ${Math.round(add)} of those minutes.${shortest && shortest.P.forearm < P.forearm ? ` With the forearm piece at ${shortest.P.forearm} mm it would take about ${Math.round(shortest.mins)}.` : ''} Choose no vents to print in under ${P0.printLimit} minutes, or turn off the time limit to keep the channels.`);
-    } else if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
+    } else if (over) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
     if (L.strain.over > 0.15) warnings.push(`Your arm curves two ways in places, so ${Math.round(L.strain.over * 100)}% of the part has to stretch or squeeze more than ${RELIEF.limit * 100}% while you form it. Press those areas on while the plastic is hottest.`);
     if (!fit.fits) warnings.push(`The flat part is ${fit.w.toFixed(0)} by ${fit.h.toFixed(0)} mm, which does not fit a ${P.bed} mm bed. Shorten the forearm piece or use a larger printer.`);
     if (!mat.onSkin) warnings.push(`${mat.name} softens at ${mat.formC[0]} to ${mat.formC[1]} °C, which is too hot to form against skin. Form it over a thick barrier, or choose PLA.`);
