@@ -54,7 +54,7 @@
     return {
       pass: D.pass, t: D.t, tMin: D.P.tMin, tMax: D.P.tMax, activity: D.P.activity, massG: D.massG, fitA: { a: D.fit.a, x0: D.fit.x0, y0: D.fit.y0 }, fos: D.check.fos, bend: D.check.bend, atZ: D.check.z, size: D.size, fits: D.fit.fits, bed: D.P.bed,
       openFrac: D.openFrac, vent: D.vent, ribScale: D.ribScale, warnings: D.warnings, seconds: D.seconds, slots: D.layout.slots.length, notch: D.layout.thumb.notch,
-      material: { name: m.name, formC: m.formC, onSkin: m.onSkin, rho: m.rho }, volume: D.layout.area * D.t, printMin: D.printMin, print: { printer: D.print.printer, machine: D.print.machine, nozzle: D.print.nozzle, process: D.print.process, shells: D.print.shells, filament: D.print.filament }, printLimit: D.P.printLimit, forearm: D.P.forearm, forearmAsked: D.forearmAsked,
+      material: { name: m.name, formC: m.formC, onSkin: m.onSkin, rho: m.rho }, volume: D.layout.area * D.t, printMin: D.printMin, print: { printer: D.print.printer, machine: D.print.machine, nozzle: D.print.nozzle, process: D.print.process, shells: D.print.shells, filament: D.print.filament }, printLimit: D.P.printLimit, forearm: D.P.forearm, forearmAsked: D.forearmAsked, palm: D.layout.palm, dorsal: D.layout.dorsal, handStrap: D.layout.slots.some(q => q.strap === 'hand'),
       mesh: { pos: pv.pos, idx: pv.idx, formed, wrap, radius, thA, x0, zLo: D.layout.zA, zHi: D.layout.zB, umax, table: { tab, tabN, u0: tu0, v0: tv0, nu, nv, d: dg }, surf }, path, thumbMode: D.layout.thumb.mode
     };
   }
@@ -74,9 +74,10 @@ The design
   Thickness       ${D.t.toFixed(2)} mm
   Mass            ${D.massG.toFixed(0)} g
   Print time      about ${Math.round(D.printMin)} min (${D.print.printer})
+  Palm piece      ${D.layout.palm} mm past the wrist${P.palm == null ? (st.H.tips ? ' (45% of your hand length, short of the crease where the knuckles bend)' : ' (the scan does not reach the fingertips; check it ends before your knuckle crease)') : ''}
   Forearm piece   ${P.forearm} mm${P.forearm < D.forearmAsked ? ` (shortened from ${D.forearmAsked} mm to keep to the ${P.printLimit} minute limit)` : ''}
   Flat size       ${D.size.w.toFixed(0)} x ${D.size.h.toFixed(0)} mm
-  Bending check   safety factor ${D.check.fos.toFixed(1)} at ${D.P.activity} use, ${D.pass ? 'passes' : 'DOES NOT PASS'}
+  Strength check  safety factor ${D.check.fos.toFixed(1)} at ${D.P.activity} use (wrist bending and strap slots), ${D.pass ? 'passes' : 'DOES NOT PASS'}
   Wrist           ${st.H.wristCirc.toFixed(0)} mm around${st.H.scaled ? ' (from your tape measurement)' : ' (from the scan; enter a tape measurement to be sure of the scale)'}
 
 1. Check the fit on paper
@@ -109,7 +110,11 @@ The design
   - If it goes wrong, reheat it and try again.
 
 4. Finish
-  Thread 25 mm hook-and-loop straps through the slots. Smooth any sharp edges with fine sandpaper.
+  Thread 25 mm hook-and-loop straps through the slots.${D.layout.slots.some(q => q.strap === 'hand') ? `
+  The strap nearest your fingers goes across the back of your hand, from the little-finger side
+  to between your thumb and index finger. It holds your hand down on the palm piece, so don't leave it off.` : ''}
+  Do the straps up firmly but not tight: you should fit a finger under each one.
+  Smooth any sharp edges with fine sandpaper.
 
 Safety
   This is a self-made splint, not a medical device. If you are injured, ask your doctor or hand therapist

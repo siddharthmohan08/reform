@@ -249,15 +249,15 @@ input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 3px rgba(
       <div class="group">
         <p class="gh">Size</p>
         <div data-sl="forearm" data-g="params" data-min="60" data-max="220" data-step="5" data-unit="mm" data-l="Forearm length"></div>
-        <div data-sl="palm" data-g="params" data-min="20" data-max="80" data-step="2" data-unit="mm" data-l="Palm length"></div>
-        <div data-sl="dorsal" data-g="params" data-min="10" data-max="60" data-step="2" data-unit="mm" data-l="Back of hand"></div>
+        <div data-sl="palm" data-g="params" data-min="20" data-max="110" data-step="2" data-unit="mm" data-l="Palm length" data-auto></div>
+        <div data-sl="dorsal" data-g="params" data-min="10" data-max="100" data-step="2" data-unit="mm" data-l="Hand sides" data-auto></div>
         <div data-sl="cover" data-g="params" data-min="0.45" data-max="0.9" data-step="0.01" data-unit="%" data-pct data-l="Wrap at the wrist"></div>
         <div data-sl="gap" data-g="params" data-min="0.5" data-max="4" data-step="0.25" data-unit="mm" data-l="Comfort gap"></div>
         <div data-sl="swelling" data-g="params" data-min="0" data-max="4" data-step="0.25" data-unit="mm" data-l="Room for swelling"></div>
       </div>
       <div class="group">
         <div class="f"><label for="limit">Print in under 45 min</label><span class="sw"><input type="checkbox" id="limit" checked><span></span></span></div>
-        <p class="hint" id="limitHint">Shortens the forearm piece if it has to.</p>
+        <p class="hint" id="limitHint">If it has to, the part is made thinner, down to the stiffness of a clinic splint, then the forearm piece shorter.</p>
         <ul class="notes" id="designNotes"></ul>
       </div>
       <div class="group"><button class="btn primary wide" data-go="print">Continue to print</button></div>
@@ -331,12 +331,12 @@ const ACT = { light: 'light', daily: 'daily', heavy: 'heavy' };
 const S = {
   step: 'scan', have: false, designed: false, formedOnce: false,
   fit: { side: 'right', tape: null, crease: 0, rot: 0, thumbRot: 0, thumbZ: 0, flip: false },
-  params: { side: 'right', material: 'pla', activity: 'daily', forearm: 120, palm: 50, dorsal: 28, cover: 0.6, opening: 'dorsal', vent: 'solid', thumb: 'cutout', gap: 1.5, swelling: 0, bed: 256, printLimit: 45 },
+  params: { side: 'right', material: 'pla', activity: 'daily', forearm: 140, palm: null, dorsal: null, cover: 0.7, opening: 'dorsal', vent: 'solid', thumb: 'cutout', gap: 1.5, swelling: 0, bed: 256, printLimit: 45 },
   seq: 0, done: 0, info: null, D: null, s: 1, temp: 0, want: null
 };
 
 /* ---------------- worker ---------------- */
-const VER = '6'; /* bump when engine.js or worker.js change, so browsers fetch the new copies */
+const VER = '7'; /* bump when engine.js or worker.js change, so browsers fetch the new copies */
 let W = null; const queue = [];
 function startWorker() {
   if (location.protocol !== 'file:') {
@@ -456,6 +456,7 @@ function onDesign(d) {
   buildPlate(d, M); ground.position.y = -(X0 + d.t + 30);
   morph(S.s);
   readouts(d); minimap(d); guide(d);
+  for (const k of ['palm', 'dorsal']) if (S.params[k] == null) { const el = document.querySelector(`[data-sl=${k}]`); if (el) el._auto(d[k]); }
   notes('designNotes', d.warnings.filter(w => !(S.info && S.info.warnings.includes(w))));
   const pr = d.print; $('setup').innerHTML = [['Printer', pr.machine], ['Nozzle', pr.nozzle], ['Filament', pr.filament], ['Process', pr.process], ['Shells', `${pr.shells} top, ${pr.shells} bottom`], ['Supports', 'Off'], ['Estimated time', fmtMin(d.printMin)]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
   $('scrub').classList.add('on');
@@ -628,13 +629,13 @@ function guide(d) {
     `Heat water to <b>${m.formC[0]}–${m.formC[1]} °C</b>, aiming for ${mid}.`,
     `Soften it for 30–60 s. Check it's only warm, then lay it smooth side up on a towel.`,
     `Rest your arm on it${d.thumbMode === 'none' ? '' : d.thumbMode === 'hole' ? ', thumb through the hole' : ', thumb in the cutout'}. Wrap the sides up and hold for 90 s.`,
-    `Thread 25 mm hook-and-loop straps through the slots.`
+    d.handStrap ? `Thread 25 mm hook-and-loop straps through the slots. The one nearest your fingers goes across the back of your hand.` : `Thread 25 mm hook-and-loop straps through the slots.`
   ].map(t => `<li><span>${t}</span></li>`).join('');
 }
 
 /* sliders */
 for (const el of $$('[data-sl]')) {
-  const k = el.dataset.sl, g = el.dataset.g, pct = 'pct' in el.dataset, zero = 'zero' in el.dataset;
+  const k = el.dataset.sl, g = el.dataset.g, pct = 'pct' in el.dataset, zero = 'zero' in el.dataset, auto = 'auto' in el.dataset;
   el.className = 'sl';
   el.innerHTML = `<span class="l">${el.dataset.l}</span><output></output><input type="range" min="${el.dataset.min}" max="${el.dataset.max}" step="${el.dataset.step}" aria-label="${el.dataset.l}">`;
   const inp = el.querySelector('input'), out = el.querySelector('output'), lo = +el.dataset.min, hi = +el.dataset.max;
@@ -642,13 +643,13 @@ for (const el of $$('[data-sl]')) {
     const v = +inp.value, p = (v - lo) / (hi - lo) * 100, z = zero ? (0 - lo) / (hi - lo) * 100 : 0;
     inp.style.setProperty('--a', Math.min(p, z) + '%'); inp.style.setProperty('--b', Math.max(p, z) + '%');
     const txt = pct ? Math.round(v * 100) : (zero && v > 0 ? '+' : '') + (Number.isInteger(+el.dataset.step) ? v : v.toFixed(2).replace(/0$/, ''));
-    out.innerHTML = `${txt}<small>${el.dataset.unit}</small>`;
+    out.innerHTML = `${txt}<small>${el.dataset.unit}</small>${auto && S[g][k] == null ? '<small> auto</small>' : ''}`;
   };
-  el._set = v => { inp.value = v; show(); };
-  inp.value = S[g][k]; show();
+  el._set = v => { inp.value = v; show(); }; el._auto = v => { inp.value = v; show(); };
+  inp.value = S[g][k] == null ? (lo + hi) / 2 : S[g][k]; show();
   inp.addEventListener('input', () => { S[g][k] = +inp.value; show(); schedule(g, 180); });
   inp.addEventListener('change', () => schedule(g, 0));
-  inp.addEventListener('dblclick', () => { if (zero) { inp.value = 0; S[g][k] = 0; show(); schedule(g, 0); } });
+  inp.addEventListener('dblclick', () => { if (zero) { inp.value = 0; S[g][k] = 0; show(); schedule(g, 0); } else if (auto) { S[g][k] = null; show(); schedule(g, 0); } });
 }
 /* segmented controls */
 for (const el of $$('.seg')) {

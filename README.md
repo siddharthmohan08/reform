@@ -11,11 +11,21 @@ Turns a phone scan of your hand and forearm into a wrist splint that prints flat
 3. **Splint.** Choose the material (PLA, PCL or PETG), how much load it has to take, the lengths, how far it wraps, the thumb opening and the vents. Each splint is checked for bending across the wrist and made only as thick as it needs to be. The thumb opening is cut where the scan shows the thumb meets the splint.
 4. **Print.** Download a zip with the flat STL, a 1:1 paper template to check the fit first, and a guide to forming it.
 
+## How the splint holds the wrist
+
+It is a palm-side splint, shaped the way hand therapists make them:
+
+- **Palm piece** reaches about 45% of the way from wrist to fingertip, short of the crease where the knuckles bend. If the scan shows your fingers curled over it, it is cut back around them.
+- **Wrap** is 70% of the way round at the wrist, where it controls the joint, 50% over the palm and 40% at the elbow end.
+- **Four straps**: two on the forearm, one just above the wrist, and one across the back of the hand that holds the hand down on the palm piece.
+- **One solid piece**, with no part narrower than 8 mm. Each strap slot keeps 9 mm of material between it and the edge.
+- **Strength check**: bending across the wrist, and the strap pulling on the material beside each slot.
+
 ## Print time
 
-By default every splint is designed to print in under 45 minutes, as one solid piece with no part narrower than 8 mm. It wraps 60% of the way around at the wrist, where it has to grip, tapering to 50% at the elbow end, and is as thin as the bending check allows (2 mm at the least). If a design would still take too long, the forearm piece is shortened 10 mm at a time, down to 100 mm. You can turn the limit off, or add ventilation holes.
+By default every splint is designed to print in under 45 minutes. It starts at 2 mm thick. If that is too slow it is made thinner, but never thinner than a plate as stiff as the 3.2 mm low-temperature plastic hand therapists use (1.6 mm in PLA, which is about nine times stiffer). If it is still too slow, the forearm piece is shortened 10 mm at a time, down to 100 mm. You can turn the limit off.
 
-The estimate is for a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the **0.28mm Extra Draft @BBL X1C** process with **6 top and 6 bottom shell layers** so the part prints solid. It was fitted to 21 Bambu Studio slices and matches them to within 1.7 minutes. A real scan slices to 41.1 minutes and the example hand to 42.3. Bambu Studio's time leaves out the printer's warm-up and bed levelling.
+The estimate is for a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the **0.28mm Extra Draft @BBL X1C** process with **6 top and 6 bottom shell layers** so the part prints solid. It was fitted to 27 Bambu Studio slices from 1.6 to 2.5 mm thick, and matches solid splints to within about a minute. A real scan slices to 43.5 minutes and the example hand to 41.1. Bambu Studio's time leaves out the printer's warm-up and bed levelling.
 
 ## Run it on your own computer
 

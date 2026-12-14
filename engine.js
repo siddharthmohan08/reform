@@ -24,9 +24,12 @@
   };
   /* Wrist moment the splint must hold against, N·mm: the hand's weight plus what it grips, at the palm. */
   const LOADS = { light: 1500, daily: 3000, heavy: 5000 };
+  /* Thinnest part allowed for a material: as stiff as a plate of the 3.2 mm low-temperature thermoplastic hand
+     therapists use (E about 350 MPa), since stiffness goes with E t^3. Rounded up to whole 0.28 mm layers on a 0.2 mm first layer. */
+  const tFloor = mat => { const t = 3.2 * Math.cbrt(350 / mat.E); return Math.max(1.6, 0.2 + 0.28 * Math.ceil((t - 0.2) / 0.28 - 1e-6)); };
   const DEFAULTS = {
     side: 'right', material: 'pla', activity: 'daily', fos: 2, gap: 1.5, swelling: 0,
-    forearm: 120, palm: 50, dorsal: 28, cover: 0.6, taper: 0.1, minWidth: 8, opening: 'dorsal', vent: 'solid', thumb: 'cutout',
+    forearm: 140, palm: null, dorsal: null, cover: 0.7, coverEnd: 0.4, coverHand: 0.5, minWidth: 8, opening: 'dorsal', vent: 'solid', thumb: 'cutout',
     tMin: 2, tMax: 4.5, bed: 256, maxBend: 2.5, printLimit: 45
   };
   /* vent patterns: spacing of the openings and the width of the ribs between them, mm */
@@ -34,9 +37,9 @@
   const VENT_ALIAS = { organic: 'holes', open: 'holes', large: 'holes', small: 'holes' };
   /* Print time on a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the
      "0.28mm Extra Draft @BBL X1C" process with 6 top and 6 bottom shell layers, so the part prints solid.
-     Fitted to 21 slices in Bambu Studio of splints from 2 to 2.5 mm thick and 23 to 92 g, solid and vented, to within 1.7 minutes. */
+     Fitted to 27 slices in Bambu Studio of splints from 1.6 to 2.5 mm thick and 23 to 92 g: solid ones to within about a minute, ones with holes to within 2.2. */
   const PRINT = { printer: 'Bambu Lab X1 Carbon, 0.4 mm nozzle', machine: 'Bambu Lab X1 Carbon', nozzle: '0.4 mm', process: '0.28mm Extra Draft @BBL X1C', shells: 6, filament: 'Bambu PLA Basic',
-    layer0: 0.2, layer: 0.28, k: [4.076, 0.555, 8.13, 10.808, 0.921] };
+    layer0: 0.2, layer: 0.28, k: [2.049, 4.83, 6.481, 11.432, 0.819] };
   function printMinutes(L, t) {
     const k = PRINT.k, n = 1 + Math.round((t - PRINT.layer0) / PRINT.layer);
     return k[0] + k[1] * L.area / 1e4 + k[2] * L.area * t / 1e4 + k[3] * L.perim * n / 1e4 + k[4] * L.loops * n / 100;
@@ -370,6 +373,13 @@
     const H = { nr, nt: NT, dz, z0: zr0, rad, raw, cx, cy, thumb, side: o.side === 'left' ? 'left' : 'right', wristCirc: per[kw] * s, waistZ: zOf(kw), scaled: !!o.tape, warnings,
       frame: { O: Oc, X, Y, Z: a, unit, s }, voxel: { V, keep: keepVox, vk } };
     H.zMin = H.z0; H.zMax = H.z0 + (nr - 1) * dz;
+    H.parts = rows.map(k => [zOf(k), S.parts[k], rowStats(S, k).w * s]);
+    { /* if the scan reaches the fingertips, the hand's length sets where the palm piece ends: short of the distal
+         palmar crease, about 45% of the way from wrist to fingertip, so the knuckles can still bend */
+      const hand = H.parts.filter(p => p[0] > 0), wmax = Math.max(...hand.map(p => p[2]), 1), tip = hand.slice(-3);
+      H.tips = tip.length === 3 && tip.every(p => p[2] < 0.45 * wmax);
+      H.palmAuto = H.tips ? clamp(Math.round(0.45 * H.zMax), 55, 95) : clamp(Math.round(H.zMax - 30), 40, 65);
+    }
     { /* the scan's points in the arm frame, for cutting the thumb opening where the thumb really is */
       const st = Math.max(1, Math.ceil(n / 120000)), out = new Float32Array(Math.ceil(n / st) * 3); let q = 0;
       for (let i = 0; i < n; i += st) { const d = [pts[i * 3] - Oc[0], pts[i * 3 + 1] - Oc[1], pts[i * 3 + 2] - Oc[2]]; out[q++] = s * dot(d, X); out[q++] = s * dot(d, Y); out[q++] = s * dot(d, a); }
@@ -466,7 +476,8 @@
 
   /* lays out one splint at thickness t: outline, thumb hole, strap slots and openings, on a grid of h mm */
   function layout(H, P, t, ribScale) {
-    const h = 0.5, zProx = -P.forearm, zPalm = P.palm, zDors = Math.min(P.dorsal, P.palm), warnings = [];
+    const palm = P.palm == null ? (H.palmAuto || 60) : P.palm, dors = P.dorsal == null ? palm - 15 : P.dorsal;
+    const h = 0.5, zProx = -P.forearm, zPalm = palm, zDors = Math.min(dors, palm), warnings = [];
     const lo = H.zMin + 4, hiZ = H.zMax - 4;
     const zA = Math.max(zProx, lo); let zB = Math.min(zPalm, hiZ);
     /* where the thumb would pass through the shell: scan points that fall inside the material (or just under it),
@@ -488,9 +499,10 @@
     const zTop = wantLoop ? Math.min(hiZ, Math.max(zB, zc1 + 16)) : zB;
     const maps = buildMaps(H, P, t, zA - 14, zTop + 14); maps.t = t;
     const vP = vOfZRows(maps.rows, zA), vD = vOfZRows(maps.rows, zB), vDo = vOfZRows(maps.rows, Math.min(zDors, zB)), vTop = vOfZRows(maps.rows, zTop);
-    const coverAt = z => P.cover - (P.taper || 0) * smooth(-35, Math.min(-45, zA + 10), z);
+    const cE = P.coverEnd == null ? P.cover : P.coverEnd, cH = P.coverHand == null ? P.cover : P.coverHand;
+    const coverAt = z => z < -25 ? lerp(P.cover, cE, smooth(-25, Math.min(-35, zA + 15), z)) : z <= 12 ? P.cover : lerp(P.cover, cH, smooth(12, 32, z));
     const halfAt = v => { const { i, t: f } = rowAtV(maps, v), r0 = maps.rows[i], r1 = maps.rows[Math.min(maps.rows.length - 1, i + 1)]; return coverAt(lerp(r0.z, r1.z, f)) * lerp(r0.C, r1.C, f) / 2; };
-    let hu = 0; for (const r of maps.rows) hu = Math.max(hu, P.cover * r.C / 2);
+    let hu = 0; for (const r of maps.rows) hu = Math.max(hu, Math.max(P.cover, cE, cH) * r.C / 2);
     const u0 = -hu - 12, v0 = vP - 12, W = Math.ceil((2 * hu + 24) / h), Ht = Math.ceil((Math.max(vD, vTop) - vP + 24) / h), N = W * Ht;
     const U = i => u0 + (i + 0.5) * h, Vv = j => v0 + (j + 0.5) * h;
     const halfRow = new Float64Array(Ht); for (let j = 0; j < Ht; j++) halfRow[j] = halfAt(Vv(j));
@@ -537,20 +549,56 @@
     if (P.thumb === 'hole' && loopBlocked) warnings.push('A loop past your thumb would press on the thumb or the next finger in this pose, so the thumb hole opens to the edge as a cutout.');
     else if (P.thumb === 'hole' && tight) warnings.push('There is no room for material around the thumb on this side, so the thumb hole opens to the edge as a cutout.');
     if (notch) for (let i = 0; i < W; i++) { let on = false; for (let j = 0; j < Ht; j++) { if (T[j * W + i]) on = true; else if (on) T[j * W + i] = 1; } }
+    { /* anything else of the hand that crosses the palm piece in this pose, such as curled fingers, is cut back from the
+         far edge the same way. Points are counted in 2 mm cells and a cell needs 2 of them, so a lone stray point is ignored. */
+      const cnt = new Map(), cs = 2;
+      if (H.pts) for (let k = 0; k < H.pts.length; k += 3) {
+        const z = H.pts[k + 2]; if (z < 10 || z > zTop + 2) continue;
+        const c = centerAt(H, z), x = H.pts[k] - c[0], y = H.pts[k + 1] - c[1], ang = Math.atan2(y, x);
+        if (needOpening && Math.abs(wrap(ang - th.theta)) <= 75 * DEG) continue;
+        if (Math.hypot(x, y) < radiusAt(H, ang, z) + clr - 0.5) continue;
+        const v = vOfZRows(maps.rows, z), u = uAtPhi(maps.rows[rowAtV(maps, v).i], ang), key = Math.floor(u / cs) + ',' + Math.floor(v / cs);
+        cnt.set(key, (cnt.get(key) || 0) + 1);
+      }
+      const F = new Uint8Array(N); let any = false;
+      for (const [key, n] of cnt) { if (n < 2) continue; const [a, b] = key.split(',').map(Number);
+        for (let j = Math.floor((b * cs - v0) / h); j < Math.ceil(((b + 1) * cs - v0) / h); j++) for (let i = Math.floor((a * cs - u0) / h); i < Math.ceil(((a + 1) * cs - u0) / h); i++)
+          if (i >= 0 && j >= 0 && i < W && j < Ht && O[j * W + i]) { F[j * W + i] = 1; any = true; } }
+      if (any) {
+        const Fd = dilate(F, 4, W, Ht, h); let zCut = 1e9;
+        for (let i = 0; i < W; i++) { let on = false; for (let j = 0; j < Ht; j++) { if (Fd[j * W + i] && O[j * W + i]) { if (!on) zCut = Math.min(zCut, Vv(j)); on = true; } if (on) T[j * W + i] = 1; } }
+        const zc = maps.rows[Math.min(maps.rows.length - 1, rowAtV(maps, zCut).i)].z;
+        warnings.push(`In the scan's pose your fingers or palm reach over the palm piece, so it is cut back around them, from ${Math.max(0, Math.round(zc))} mm past the wrist.`);
+      }
+    }
     const thumbClear = Math.abs(ut) < halfD - 4;
     if (!thumbClear && needOpening && P.thumb === 'hole' && !loopBlocked && !tight) warnings.push('The thumb sits near the opening, so the thumb hole opens into the edge.');
 
     /* strap slots: three straps across the opening, kept clear of the thumb hole */
     const Sl = new Uint8Array(N), slots = [], Td = dilate(T, 8, W, Ht, h);
-    const zs = [zA + 26, (zA + 26 + Math.min(-14, zB)) / 2, Math.min(-14, zB - 10)];
-    for (const z of zs) {
-      const v = vOfZRows(maps.rows, z), hw = halfAt(v);
+    const SW = 2.2, SL = 13.5, keep = (P.minWidth || 8) + 1; /* slot half-width and half-length for 25 mm straps */
+    const fits = (us, v) => { /* the slot, with keep mm of solid material all round it, lies inside the part and clear of the thumb */
+      for (let j = Math.floor((v - SL - keep - v0) / h); j <= Math.ceil((v + SL + keep - v0) / h); j++) for (let i = Math.floor((us - SW - keep - u0) / h); i <= Math.ceil((us + SW + keep - u0) / h); i++) {
+        if (i < 0 || j < 0 || i >= W || j >= Ht) return false; const k = j * W + i; if (!O[k] || T[k]) return false; }
+      return true; };
+    const place = (z, sg, tries) => { for (const dz of tries) { const zz = z + dz; if (zz < zA + 5 || zz > zB - 5) continue; const v = vOfZRows(maps.rows, zz); for (const ex of [2, 5, 8, 12, 16]) { const us = sg * (halfAt(v) - SW - keep - ex); if (fits(us, v)) return { u: us, v, z: zz }; } } return null; };
+    const near = [0, 2, -2, 4, -4, 6, -6, 8, -8, 10, -10, 12, -12];
+    const zw = Math.min(-16, zB - 30), zH = zDors - SL - keep - 2, straps = [
+      { name: 'forearm', z: zA + SL + keep + 4, tries: near.map(d => Math.abs(d)) },
+      { name: 'middle', z: (zA + SL + keep + 4 + zw) / 2, tries: near },
+      { name: 'wrist', z: zw, tries: near.map(d => -Math.abs(d)) },
+      { name: 'hand', z: zH, tries: Array.from({ length: 22 }, (_, k) => -2 * k) }];
+    let handSlots = 0;
+    for (const st of straps) {
+      if (st.name === 'hand' && st.z < zw + 2 * SL + 12) continue;
       for (const sg of [-1, 1]) {
-        const us = sg * (hw - 12.5), ic = Math.floor((us - u0) / h), jc = Math.floor((v - v0) / h); if (ic < 0 || ic >= W || jc < 0 || jc >= Ht || Td[jc * W + ic] || !O[jc * W + ic]) continue;
-        slots.push({ u: us, v, z });
-        for (let j = Math.max(0, jc - 30); j < Math.min(Ht, jc + 30); j++) for (let i = Math.max(0, ic - 8); i < Math.min(W, ic + 8); i++) if (Math.abs(U(i) - us) <= 2.2 && Math.abs(Vv(j) - v) <= 13.5) Sl[j * W + i] = 1;
+        let tries = st.tries; if (st.name === 'hand') tries = tries.filter(d => st.z + d >= zw + 2 * SL + 12);
+        const sp = place(st.z, sg, tries); if (!sp) continue; sp.strap = st.name; slots.push(sp); if (st.name === 'hand') handSlots++;
+        const ic = Math.floor((sp.u - u0) / h), jc = Math.floor((sp.v - v0) / h);
+        for (let j = Math.max(0, jc - 32); j < Math.min(Ht, jc + 32); j++) for (let i = Math.max(0, ic - 8); i < Math.min(W, ic + 8); i++) if (Math.abs(U(i) - sp.u) <= SW && Math.abs(Vv(j) - sp.v) <= SL) Sl[j * W + i] = 1;
       }
     }
+    if (handSlots < 2) warnings.push(handSlots ? 'There is room for a hand strap slot on one side only. Take that strap across the back of the hand and between the thumb and index finger.' : 'There is no room for a strap across the hand, so nothing holds the hand down on the palm piece. Make the palm piece longer, or wrap more of the hand.');
     /* parts that stay solid: a border, and rims around the thumb hole and slots */
     const dOut = edt(notM(O), W, Ht, h), rimT = dilate(T, 4.5, W, Ht, h), rimS = dilate(Sl, 6.5, W, Ht, h);
     /* openings: rounded cells between organic ribs, smaller and with heavier ribs around the wrist where bending is greatest */
@@ -590,7 +638,7 @@
     let loops = 0; { const seen = new Uint8Array(N); for (let s0 = 0; s0 < N; s0++) { if (Sd[s0] || seen[s0]) continue; loops++; const st = [s0]; seen[s0] = 1;
       while (st.length) { const q = st.pop(), x = q % W, y = (q - x) / W; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= Ht) continue; const r = yy * W + xx; if (!Sd[r] && !seen[r]) { seen[r] = 1; st.push(r); } } } } }
     let outlineArea = 0; for (let i = 0; i < N; i++) outlineArea += O[i] && !T[i] ? 1 : 0; outlineArea *= h * h;
-    return { h, W, Ht, u0, v0, solid: Sd, sd, maps, area, openFrac: 1 - area / outlineArea, perim, loops, slots, thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt };
+    return { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, sd, maps, area, openFrac: 1 - area / outlineArea, perim, loops, slots, thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt };
   }
 
   /* Bending check across the wrist: the formed cross-section, with its openings, against the wrist moment. */
@@ -613,7 +661,17 @@
       const sig = Math.max(M * (cxm + t / 2) / Iy, 0.6 * M * (cym + t / 2) / Ix), fos = allow / sig, bend = M * 40 / (mat.E * Iy) / DEG;
       if (!worst || fos < worst.fos) worst = { z, fos, sigma: sig, bend, I: Iy };
     }
-    return worst || { z: 0, fos: 0, sigma: Infinity, bend: Infinity, I: 0 };
+    worst = worst || { z: 0, fos: 0, sigma: Infinity, bend: Infinity, I: 0 };
+    /* strap slots: the strip of material beside each slot is pulled sideways by its strap, like a beam held at both
+       ends. Straps on either side of the wrist hold the wrist moment over their distance from it; never less than a
+       firm 30 N pull per slot. sigma = F L / (2 t b^2) for a strip b wide and t thick over the slot's length L. */
+    let slotFos = Infinity, slotZ = null; const b = (P.minWidth || 8) + 1, Ls = 27;
+    for (const q of L.slots || []) {
+      const lever = Math.max(25, Math.abs(q.z)), F = Math.max(30, M / lever / 2), sg = F * Ls / (2 * t * b * b), f = allow / sg;
+      if (f < slotFos) { slotFos = f; slotZ = q.z; }
+    }
+    worst.slotFos = slotFos; worst.slotZ = slotZ; worst.sectionFos = worst.fos; worst.fos = Math.min(worst.fos, slotFos);
+    return worst;
   }
 
   /* ---------- meshes ---------- */
@@ -677,6 +735,7 @@
     const P0 = Object.assign({}, DEFAULTS, params), mat = MATERIALS[P0.material], t0 = Date.now();
     P0.vent = VENT_ALIAS[P0.vent] || (VENTS[P0.vent] ? P0.vent : 'solid');
     /* thinnest part that passes the bending check, with heavier ribs (or no vents) if it has to */
+    const floor = tFloor(mat); P0.tMin = Math.max(P0.tMin, floor);
     const attempt = P => {
       const tries = []; let ribScale = 1, L = null, pick = null;
       for (let round = 0; round < 4 && !pick; round++) {
@@ -690,13 +749,18 @@
       return { P, L, t: pick.t, vent: pick.vent, ribScale, s, pass: pass && s.fos >= P.fos, tries, mins: printMinutes(L, pick.t) };
     };
     /* keep to the print time limit: shorten the forearm piece, 10 mm at a time, until it fits (1 minute kept spare) */
-    let A = attempt(P0); const want = P0.printLimit ? P0.printLimit - 1 : Infinity, asked = P0.forearm;
-    if (A.mins > want) { /* not below 100 mm, and if even that is too slow, keep the length that was asked for */
-      const first = A;
-      for (let f = asked - 10; f >= 100; f -= 10) { const B = attempt(Object.assign({}, P0, { forearm: f })); if (B.mins <= want && (B.pass || !first.pass)) { A = B; break; } }
+    let A = attempt(P0); const want = P0.printLimit ? P0.printLimit - (P0.vent === 'solid' ? 1.5 : 3) : Infinity, asked = P0.forearm, tAsked = P0.tMin;
+    let thinned = false;
+    if (A.mins > want && floor < P0.tMin) { /* first: thinner, down to the stiffness of a clinic splint */
+      const B = attempt(Object.assign({}, P0, { tMin: floor })); if (B.pass || !A.pass) { A = B; thinned = true; }
+    }
+    if (A.mins > want) { /* then shorter, not below 100 mm; if even that is too slow, keep the length that was asked for */
+      const first = A, Pt = Object.assign({}, P0, { tMin: thinned ? floor : P0.tMin });
+      for (let f = asked - 10; f >= 100; f -= 10) { const B = attempt(Object.assign({}, Pt, { forearm: f })); if (B.mins <= want && (B.pass || !first.pass)) { A = B; break; } }
     }
     const { P, L, t, s } = A, flat = flatMesh(L, t, 0.6), preview = flatMesh(L, t, 1.4), fit = bedFit(L, P.bed);
     const massG = L.area * t * mat.rho, warnings = H.warnings.concat(L.warnings);
+    if (A.t < tAsked - 1e-6) warnings.push(`To print in ${P0.printLimit} minutes the part is ${A.t.toFixed(1)} mm thick instead of ${tAsked.toFixed(1)} mm. In ${mat.name.split(',')[0]} that is still as stiff as the 3.2 mm plastic hand therapists use. Turn off the time limit for ${tAsked.toFixed(1)} mm.`);
     if (P.forearm < asked) warnings.push(`To print in ${P0.printLimit} minutes the forearm piece is ${P.forearm} mm instead of ${asked} mm. Turn off the time limit to keep it longer.`);
     if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
     if (!fit.fits) warnings.push(`The flat part is ${fit.w.toFixed(0)} by ${fit.h.toFixed(0)} mm, which does not fit a ${P.bed} mm bed. Shorten the forearm piece or use a larger printer.`);
@@ -760,6 +824,6 @@
     return new Blob([...chunks, ...central, new Uint8Array(e.buffer)], { type: 'application/zip' });
   }
 
-  const api = { MATERIALS, LOADS, DEFAULTS, VENTS, PRINT, printMinutes, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt };
+  const api = { MATERIALS, LOADS, DEFAULTS, tFloor, VENTS, PRINT, printMinutes, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ReformEngine = api;
 })(typeof self !== 'undefined' ? self : this);
