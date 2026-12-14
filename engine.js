@@ -643,10 +643,18 @@
         if (c > bestC) { bestC = c; bestL = L; } L++; }
       for (let i = 0; i < N; i++) if (lab[i] !== bestL) Sd[i] = 0;
     }
+    let outlineArea = 0; for (let i = 0; i < N; i++) outlineArea += O[i] && !T[i] ? 1 : 0; outlineArea *= h * h;
+    const L = { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, maps, outlineArea, slots, rh: ridgeH(P), thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt, cuts: [] };
+    return finishSolid(L, P);
+  }
+  /* everything that follows from the solid map: the distance field for the mesh, the air-channel ridges, and what
+     the print-time model needs (area, outline length, number of loops) */
+  function finishSolid(L, P) {
+    const { h, W, Ht, u0, solid: Sd } = L, N = W * Ht, Vv = j => L.v0 + j * h;
     const dIn = edt(notM(Sd), W, Ht, h), dO = edt(Sd, W, Ht, h), sd = new Float32Array(N);
-    /* ridges: lines along the arm, a fixed distance apart around it, kept 4.5 mm in from every edge, slot and
+    /* ridges: lines along the arm, a fixed distance apart around it, kept 4.5 mm in from every edge, slot, cut and
        opening, so each channel between them is open at the ends of the splint */
-    const rh = ridgeH(P), ridges = [];
+    const rh = L.rh, ridges = [];
     if (rh) {
       const gap = P.ridgeGap || 12, edge = 4.5, minLen = 16;
       for (let u = -gap / 2 - gap * Math.floor((-u0) / gap); u < u0 + W * h; u += gap) {
@@ -664,9 +672,158 @@
     perim *= h * Math.PI / 4;
     let loops = 0; { const seen = new Uint8Array(N); for (let s0 = 0; s0 < N; s0++) { if (Sd[s0] || seen[s0]) continue; loops++; const st = [s0]; seen[s0] = 1;
       while (st.length) { const q = st.pop(), x = q % W, y = (q - x) / W; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= Ht) continue; const r = yy * W + xx; if (!Sd[r] && !seen[r]) { seen[r] = 1; st.push(r); } } } } }
-    let outlineArea = 0; for (let i = 0; i < N; i++) outlineArea += O[i] && !T[i] ? 1 : 0; outlineArea *= h * h;
-    return { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, sd, maps, area, openFrac: 1 - area / outlineArea, perim, loops, slots, ridges, rh, thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt };
+    return Object.assign(L, { sd, area, openFrac: 1 - area / L.outlineArea, perim, loops, ridges });
   }
+
+  /* ---------- developing the shell: a flat shape that only bends ---------- */
+  /* The shell is curved two ways (the forearm tapers and changes shape, the wrist flares into the palm), so no flat
+     sheet fits it by bending alone. This finds the flat shape that needs the least stretch everywhere (as-rigid-as-
+     possible flattening of the formed shell, on a 4 mm grid), then cuts relief slits in from the side edges where
+     the sheet would otherwise have to stretch or squash more than RELIEF.limit. A slit lets the material on either
+     side fan apart (or close up) instead of stretching. Each slit ends in a round hole so it cannot tear on. */
+  const RELIEF = { limit: 0.05, maxCuts: 6, grid: 4, spacing: 20, depth: 0.4, maxDepth: 48, minDepth: 10, slit: 1.2, hole: 1.6, rounds: 2, iters: 18 };
+  function develop(H, L, t, cuts) {
+    const { W, Ht, h, u0, v0, solid } = L, step = Math.round(RELIEF.grid / h), cs = step * h, gw = Math.floor(W / step), gh = Math.floor(Ht / step);
+    const on = new Uint8Array(gw * gh);
+    for (let J = 0; J < gh; J++) for (let I = 0; I < gw; I++) { let c = 0;
+      for (let j = J * step; j < (J + 1) * step && !c; j++) for (let i = I * step; i < (I + 1) * step; i++) if (solid[j * W + i]) { c = 1; break; }
+      on[J * gw + I] = c; }
+    /* a slit runs along the grid line between cell rows J-1 and J: its corners get a second vertex for the row below */
+    const split = new Set(); for (const c of cuts) for (let I = c.I0; I <= c.I1; I++) split.add(I + ',' + c.J);
+    const vid = new Int32Array((gw + 1) * (gh + 1)).fill(-1), dup = new Map(), U = [], V = [], cell = new Int32Array(gw * gh * 4).fill(-1);
+    const vtx = (I, J, below) => { const k = J * (gw + 1) + I;
+      if (below && split.has(I + ',' + J)) { if (!dup.has(k)) { dup.set(k, U.length); U.push(u0 + I * cs); V.push(v0 + J * cs); } return dup.get(k); }
+      if (vid[k] < 0) { vid[k] = U.length; U.push(u0 + I * cs); V.push(v0 + J * cs); } return vid[k]; };
+    const tris = [];
+    for (let J = 0; J < gh; J++) for (let I = 0; I < gw; I++) if (on[J * gw + I]) {
+      const a = vtx(I, J), b = vtx(I + 1, J), c = vtx(I + 1, J + 1, true), d = vtx(I, J + 1, true);
+      cell.set([a, b, c, d], (J * gw + I) * 4); tris.push([a, b, c, J * gw + I], [a, c, d, J * gw + I]);
+    }
+    const n = U.length, Pf = new Float64Array(n * 3);
+    for (let i = 0; i < n; i++) Pf.set(formedAt(H, L.maps, U[i], V[i], t / 2), 3 * i);
+    const nt = tris.length, loc = new Float64Array(nt * 6), cot = new Float64Array(nt * 3);
+    for (let k = 0; k < nt; k++) {
+      const [a, b, c] = tris[k], e1 = [0, 1, 2].map(q => Pf[3 * b + q] - Pf[3 * a + q]), e2 = [0, 1, 2].map(q => Pf[3 * c + q] - Pf[3 * a + q]), l1 = Math.hypot(...e1) || 1e-9;
+      const x = e1.map(q => q / l1), d2 = e2[0] * x[0] + e2[1] * x[1] + e2[2] * x[2], y2 = Math.max(1e-9, Math.hypot(e2[0] - d2 * x[0], e2[1] - d2 * x[1], e2[2] - d2 * x[2]));
+      const q = [[0, 0], [l1, 0], [d2, y2]]; loc.set([0, 0, l1, 0, d2, y2], 6 * k);
+      for (let r = 0; r < 3; r++) { const o = q[r], p1 = q[(r + 1) % 3], p2 = q[(r + 2) % 3], ux = p1[0] - o[0], uy = p1[1] - o[1], wx = p2[0] - o[0], wy = p2[1] - o[1];
+        cot[3 * k + r] = clamp((ux * wx + uy * wy) / Math.abs(ux * wy - uy * wx), 1e-3, 50); }
+    }
+    /* cotangent Laplacian, solved by conjugate gradients with a light pull towards the last answer */
+    const nb = Array.from({ length: n }, () => new Map()), diag = new Float64Array(n);
+    for (let k = 0; k < nt; k++) { const tr = tris[k]; for (let r = 0; r < 3; r++) { const i = tr[(r + 1) % 3], j = tr[(r + 2) % 3], w = cot[3 * k + r] / 2;
+      nb[i].set(j, (nb[i].get(j) || 0) + w); nb[j].set(i, (nb[j].get(i) || 0) + w); diag[i] += w; diag[j] += w; } }
+    const NB = nb.map(m => [...m]); let md = 0; for (let i = 0; i < n; i++) md += diag[i]; const reg = 1e-5 * md / Math.max(1, n);
+    const mul = (x, out) => { for (let i = 0; i < n; i++) { let a = (diag[i] + reg) * x[i]; for (const [j, w] of NB[i]) a -= w * x[j]; out[i] = a; } };
+    const r = new Float64Array(n), pp = new Float64Array(n), Ap = new Float64Array(n);
+    const cg = (b, x, it) => { mul(x, Ap); let rr = 0; for (let i = 0; i < n; i++) { r[i] = b[i] + reg * x[i] - Ap[i]; pp[i] = r[i]; rr += r[i] * r[i]; }
+      for (let k = 0; k < it && rr > 1e-12; k++) { mul(pp, Ap); let pAp = 0; for (let i = 0; i < n; i++) pAp += pp[i] * Ap[i]; const al = rr / pAp; let rn = 0;
+        for (let i = 0; i < n; i++) { x[i] += al * pp[i]; r[i] -= al * Ap[i]; rn += r[i] * r[i]; } for (let i = 0; i < n; i++) pp[i] = r[i] + rn / rr * pp[i]; rr = rn; } };
+    const X = Float64Array.from(U), Y = Float64Array.from(V), R = new Float64Array(nt * 4), bx = new Float64Array(n), by = new Float64Array(n);
+    for (let it = 0; it < RELIEF.iters; it++) {
+      for (let k = 0; k < nt; k++) { const tr = tris[k]; let s11 = 0, s12 = 0, s21 = 0, s22 = 0;
+        for (let q = 0; q < 3; q++) { const i = tr[(q + 1) % 3], j = tr[(q + 2) % 3], w = cot[3 * k + q], si = (q + 1) % 3, sj = (q + 2) % 3;
+          const ex = loc[6 * k + 2 * si] - loc[6 * k + 2 * sj], ey = loc[6 * k + 2 * si + 1] - loc[6 * k + 2 * sj + 1], fx = X[i] - X[j], fy = Y[i] - Y[j];
+          s11 += w * fx * ex; s12 += w * fx * ey; s21 += w * fy * ex; s22 += w * fy * ey; }
+        const a = s11 + s22, b = s21 - s12, l = Math.hypot(a, b) || 1; R[4 * k] = a / l; R[4 * k + 1] = -b / l; R[4 * k + 2] = b / l; R[4 * k + 3] = a / l; }
+      bx.fill(0); by.fill(0);
+      for (let k = 0; k < nt; k++) { const tr = tris[k];
+        for (let q = 0; q < 3; q++) { const i = tr[(q + 1) % 3], j = tr[(q + 2) % 3], w = cot[3 * k + q] / 2, si = (q + 1) % 3, sj = (q + 2) % 3;
+          const ex = loc[6 * k + 2 * si] - loc[6 * k + 2 * sj], ey = loc[6 * k + 2 * si + 1] - loc[6 * k + 2 * sj + 1], rx = R[4 * k] * ex + R[4 * k + 1] * ey, ry = R[4 * k + 2] * ex + R[4 * k + 3] * ey;
+          bx[i] += w * rx; by[i] += w * ry; bx[j] -= w * rx; by[j] -= w * ry; } }
+      cg(bx, X, 120); cg(by, Y, 120);
+    }
+    /* put it back where the unrolled pattern was (best rigid fit), so the flat part keeps its place and turn */
+    { let su = 0, sv = 0, sx = 0, sy = 0; for (let i = 0; i < n; i++) { su += U[i]; sv += V[i]; sx += X[i]; sy += Y[i]; } su /= n; sv /= n; sx /= n; sy /= n;
+      let a = 0, b = 0; for (let i = 0; i < n; i++) { const x = X[i] - sx, y = Y[i] - sy, u = U[i] - su, v = V[i] - sv; a += x * u + y * v; b += x * v - y * u; }
+      const th = Math.atan2(b, a), c = Math.cos(th), s = Math.sin(th);
+      for (let i = 0; i < n; i++) { const x = X[i] - sx, y = Y[i] - sy; X[i] = su + c * x - s * y; Y[i] = sv + s * x + c * y; } }
+    /* strain left in each triangle: the larger of its two principal stretches, flat to formed */
+    const strain = new Float64Array(nt);
+    for (let k = 0; k < nt; k++) { const [a, b, c] = tris[k];
+      const f1x = X[b] - X[a], f1y = Y[b] - Y[a], f2x = X[c] - X[a], f2y = Y[c] - Y[a], det = f1x * f2y - f1y * f2x;
+      if (det <= 0) { strain[k] = 1; continue; }
+      const i11 = f2y / det, i12 = -f2x / det, i21 = -f1y / det, i22 = f1x / det, g1x = loc[6 * k + 2], g1y = loc[6 * k + 3], g2x = loc[6 * k + 4], g2y = loc[6 * k + 5];
+      const m11 = g1x * i11 + g2x * i21, m12 = g1x * i12 + g2x * i22, m21 = g1y * i11 + g2y * i21, m22 = g1y * i12 + g2y * i22;
+      const pq = m11 * m11 + m21 * m21, qq = m12 * m12 + m22 * m22, rq = m11 * m12 + m21 * m22, tr2 = (pq + qq) / 2, dd = Math.sqrt(Math.max(0, tr2 * tr2 - (pq * qq - rq * rq)));
+      const l1 = Math.sqrt(tr2 + dd) - 1, l2 = Math.sqrt(Math.max(0, tr2 - dd)) - 1; strain[k] = Math.abs(l1) > Math.abs(l2) ? l1 : l2; }
+    /* flat position of any point of the pattern, from the triangle it falls in */
+    const map = (u, v) => {
+      let I = Math.floor((u - u0) / cs), J = Math.floor((v - v0) / cs);
+      if (I < 0 || J < 0 || I >= gw || J >= gh || cell[(J * gw + I) * 4] < 0) { let best = -1, bd = 1e9;
+        for (let dj = -3; dj <= 3; dj++) for (let di = -3; di <= 3; di++) { const II = I + di, JJ = J + dj; if (II < 0 || JJ < 0 || II >= gw || JJ >= gh || cell[(JJ * gw + II) * 4] < 0) continue; const d = di * di + dj * dj; if (d < bd) { bd = d; best = JJ * gw + II; } }
+        if (best < 0) return [u, v]; I = best % gw; J = (best - I) / gw; }
+      const fx = (u - u0) / cs - I, fy = (v - v0) / cs - J, o = (J * gw + I) * 4, a = cell[o], b = cell[o + 1], c = cell[o + 2], d = cell[o + 3];
+      return fy <= fx ? [X[a] + fx * (X[b] - X[a]) + fy * (X[c] - X[b]), Y[a] + fx * (Y[b] - Y[a]) + fy * (Y[c] - Y[b])]
+                      : [X[a] + fy * (X[d] - X[a]) + fx * (X[c] - X[d]), Y[a] + fy * (Y[d] - Y[a]) + fx * (Y[c] - Y[d])];
+    };
+    /* how far each slit opens in the flat part: + is a V gap (material taken out), - would be an overlap */
+    const open = cuts.map(c => { const g = []; for (let I = c.I0; I <= c.I1; I++) { const k = c.J * (gw + 1) + I; g.push(dup.has(k) && vid[k] >= 0 ? Y[vid[k]] - Y[dup.get(k)] : 0); }
+      return { g, min: Math.min(...g), max: Math.max(...g) }; });
+    return { map, strain, tris, gw, gh, on, cs, X, Y, open };
+  }
+  /* strain statistics by area */
+  function strainStats(dv) { const a = Array.from(dv.strain).sort((x, y) => Math.abs(x) - Math.abs(y)), n = a.length || 1, q = f => Math.abs(a[Math.min(n - 1, Math.floor(f * n))] || 0);
+    return { p95: q(0.95), p99: q(0.99), max: q(1 - 1e-9), over: a.filter(x => Math.abs(x) > RELIEF.limit).length / n }; }
+  /* relief slits from the side edges where the flat sheet would have to stretch, then the flat shape with them */
+  function relieve(H, P, L, t) {
+    const lim = RELIEF.limit, cuts = [], { W, Ht, h, u0, v0 } = L, base = L.solid.slice(); let dv = develop(H, L, t, cuts);
+    const { gw, gh, on, cs } = dv, sp = Math.round(RELIEF.spacing / cs);
+    const nearSlot = (u, v) => L.slots.some(q => Math.abs(u - q.u) < 2.2 + 5 && Math.abs(v - q.v) < 13.5 + 3.5);
+    /* cut a slit into a solid map, and where the developed shape says the two sides would overlap, a V of that width
+       (half from each side): that part of the edge is left open once formed, instead of being stretched shut */
+    const carve = (S, c, open) => {
+      const v = v0 + c.J * cs, half = RELIEF.slit / 2, rr = RELIEF.hole, ut = u0 + c.tipI * cs, n = c.I1 - c.I0 + 1;
+      const wAt = u => { const f = clamp((u - u0) / cs - c.I0, 0, n - 1), k = Math.floor(f), a = f - k, g = open ? lerp(open[Math.min(n - 1, k)], open[Math.min(n - 1, k + 1)], a) : 0; return Math.max(half, -g / 2 + half); };
+      const ua = c.side < 0 ? -1e9 : ut, ub = c.side < 0 ? ut : 1e9, reach = Math.max(rr, ...(open || [0]).map(g => -g / 2 + half)) + h;
+      for (let j = Math.max(0, Math.floor((v - reach - v0) / h)); j <= Math.min(Ht - 1, Math.ceil((v + reach - v0) / h)); j++) for (let i = 0; i < W; i++) {
+        const u = u0 + i * h, vv = v0 + j * h; if (!S[j * W + i]) continue;
+        if ((u >= ua && u <= ub && Math.abs(vv - v) <= wAt(u)) || Math.hypot(u - ut, vv - v) <= rr) S[j * W + i] = 0;
+      }
+    };
+    const fosWith = (list, opens) => { const S = base.slice(); list.forEach((c, k) => carve(S, c, opens && opens[k])); return strength(H, P, Object.assign({}, L, { solid: S }), t).fos; };
+    const need = Math.min(P.fos, strength(H, P, L, t).fos);
+    for (let round = 0; round < RELIEF.rounds; round++) {
+      const ex = new Float64Array(gw * gh); dv.tris.forEach((tr, k) => { ex[tr[3]] += Math.max(0, Math.abs(dv.strain[k]) - lim); });
+      const cand = [];
+      for (let J = 2; J < gh - 1; J++) {
+        let lo = -1, hi = -1; for (let I = 0; I < gw; I++) if (on[J * gw + I] && on[(J - 1) * gw + I]) { if (lo < 0) lo = I; hi = I; }
+        if (lo < 0 || hi - lo < 8) continue;
+        const k = clamp(Math.round(RELIEF.depth * (hi - lo + 1)), Math.ceil(RELIEF.minDepth / cs), Math.floor(RELIEF.maxDepth / cs));
+        for (const side of [-1, 1]) {
+          const I0 = side < 0 ? lo : hi + 1 - k, I1 = side < 0 ? lo + k - 1 : hi + 1; let score = 0;
+          for (let JJ = J - 2; JJ <= J + 1; JJ++) for (let I = Math.max(0, I0 - 1); I <= Math.min(gw - 1, I1); I++) score += ex[JJ * gw + I];
+          let ok = score > 0.02;
+          for (let I = I0; I <= I1 && ok; I++) { if (nearSlot(u0 + I * cs, v0 + J * cs)) ok = false; if (I > I0 && I < I1 && !(on[J * gw + I] && on[(J - 1) * gw + I])) ok = false; }
+          if (ok) cand.push({ J, I0: side < 0 ? I0 : I0 + 1, I1: side < 0 ? I1 - 1 : I1, side, score, tipI: side < 0 ? I1 : I0 });
+        }
+      }
+      cand.sort((a, b) => b.score - a.score); let added = 0;
+      for (const c of cand) {
+        /* not next to another cut on the same side, not straight across from one on the other side, and only if the
+           part is still strong enough with it */
+        if (cuts.length >= RELIEF.maxCuts) break;
+        if (cuts.some(o => (o.side === c.side && Math.abs(o.J - c.J) < sp) || Math.abs(o.J - c.J) < 3)) continue;
+        if (fosWith(cuts.concat([c])) < need) continue;
+        cuts.push(c); added++;
+      }
+      if (!added) break;
+      dv = develop(H, L, t, cuts);
+    }
+    /* final shape: slits, with a V where the sides would overlap; drop cuts (least useful first) until it is strong enough */
+    let opens = dv.open.map((o, k) => o.g);
+    while (cuts.length && fosWith(cuts, opens) < need) { let worst = 0; cuts.forEach((c, k) => { if (c.score < cuts[worst].score) worst = k; }); cuts.splice(worst, 1); dv = develop(H, L, t, cuts); opens = dv.open.map(o => o.g); }
+    if (cuts.length) {
+      const S = base.slice(); cuts.forEach((c, k) => { carve(S, c, opens[k]); const v = v0 + c.J * cs; c.u = u0 + c.tipI * cs; c.v = v; c.z = L.maps.rows[rowAtV(L.maps, v).i].z; c.vee = Math.max(0, -Math.min(0, ...opens[k])); });
+      L.solid.set(S); finishSolid(L, P);
+    }
+    L.cuts = cuts; L.dev = dv; L.strain = strainStats(dv); L.flatMap = dv.map;
+    return L;
+  }
+  /* the mesh of the unrolled pattern, moved to its developed flat shape */
+  function warpMesh(m, map) { const p = m.pos, out = new Float32Array(p.length);
+    for (let i = 0; i < p.length; i += 3) { const f = map(p[i], p[i + 1]); out[i] = f[0]; out[i + 1] = f[1]; out[i + 2] = p[i + 2]; }
+    return { pos: out, idx: m.idx }; }
 
   /* Bending check across the wrist: the formed cross-section, with its openings, against the wrist moment. */
   function strength(H, P, L, t) {
@@ -766,7 +923,7 @@
   }
   /* smallest-footprint turn of the flat part, and whether it fits a square bed */
   function bedFit(L, bed) {
-    const pts = []; for (let j = 1; j < L.Ht - 1; j += 2) for (let i = 1; i < L.W - 1; i += 2) { const k = j * L.W + i; if (L.solid[k] && (!L.solid[k - 2] || !L.solid[k + 2] || !L.solid[k - 2 * L.W] || !L.solid[k + 2 * L.W])) pts.push([L.u0 + i * L.h, L.v0 + j * L.h]); }
+    const pts = []; for (let j = 1; j < L.Ht - 1; j += 2) for (let i = 1; i < L.W - 1; i += 2) { const k = j * L.W + i; if (L.solid[k] && (!L.solid[k - 2] || !L.solid[k + 2] || !L.solid[k - 2 * L.W] || !L.solid[k + 2 * L.W])) pts.push(L.flatMap ? L.flatMap(L.u0 + i * L.h, L.v0 + j * L.h) : [L.u0 + i * L.h, L.v0 + j * L.h]); }
     let best = null;
     for (let a = 0; a < 180; a += 2) { const c = Math.cos(a * DEG), s = Math.sin(a * DEG); let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
       for (const [u, v] of pts) { const x = c * u - s * v, y = s * u + c * v; x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
@@ -802,7 +959,12 @@
       const first = A, Pt = Object.assign({}, P0, { tMin: thinned ? floor : P0.tMin });
       for (let f = asked - 10; f >= 100; f -= 10) { const B = attempt(Object.assign({}, Pt, { forearm: f })); shortest = B; if (B.mins <= want && (B.pass || !first.pass)) { A = B; break; } }
     }
-    const { P, L, t, s } = A, flat = flatMesh(L, t, 0.6), preview = flatMesh(L, t, 1.4), fit = bedFit(L, P.bed);
+    /* relief cuts so the flat part only has to bend; then the strength and time of the part with them. If the cuts
+       push a part that fitted the time limit over it, shorten the forearm piece a little more. */
+    const relieved = B => { relieve(H, B.P, B.L, B.t); B.s = strength(H, B.P, B.L, B.t); B.pass = B.pass && B.s.fos >= B.P.fos; B.mins = printMinutes(B.L, B.t, mat); return B; };
+    { const fitted = A.mins <= want; relieved(A);
+      for (let f = A.P.forearm - 10; fitted && A.mins > want && f >= 100; f -= 10) { const B = relieved(attempt(Object.assign({}, A.P, { forearm: f }))); if (B.pass || !A.pass) A = B; } }
+    const { P, L, t, s } = A, flat = warpMesh(flatMesh(L, t, 0.6), L.flatMap), preview = flatMesh(L, t, 1.4), fit = bedFit(L, P.bed);
     const ridgeVol = L.rh ? L.ridges.reduce((a, r) => a + r.v1 - r.v0 - 4, 0) * ridgeArea() * L.rh : 0;
     const massG = (L.area * t + ridgeVol) * mat.rho, warnings = H.warnings.concat(L.warnings);
     if (A.t < tAsked - 1e-6) warnings.push(`To print in ${P0.printLimit} minutes the part is ${A.t.toFixed(1)} mm thick instead of ${tAsked.toFixed(1)} mm. In ${mat.name.split(',')[0]} that is still as stiff as the 3.2 mm plastic hand therapists use. Turn off the time limit for ${tAsked.toFixed(1)} mm.`);
@@ -811,6 +973,7 @@
       const add = A.mins - printMinutes({ area: L.area, perim: L.perim, loops: L.loops }, t, mat);
       warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit. The air channels add about ${Math.round(add)} of those minutes.${shortest && shortest.P.forearm < P.forearm ? ` With the forearm piece at ${shortest.P.forearm} mm it would take about ${Math.round(shortest.mins)}.` : ''} Choose no vents to print in under ${P0.printLimit} minutes, or turn off the time limit to keep the channels.`);
     } else if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
+    if (L.strain.over > 0.15) warnings.push(`Your arm curves two ways in places, so ${Math.round(L.strain.over * 100)}% of the part has to stretch or squeeze more than ${RELIEF.limit * 100}% while you form it. Press those areas on while the plastic is hottest.`);
     if (!fit.fits) warnings.push(`The flat part is ${fit.w.toFixed(0)} by ${fit.h.toFixed(0)} mm, which does not fit a ${P.bed} mm bed. Shorten the forearm piece or use a larger printer.`);
     if (!mat.onSkin) warnings.push(`${mat.name} softens at ${mat.formC[0]} to ${mat.formC[1]} °C, which is too hot to form against skin. Form it over a thick barrier, or choose PLA.`);
     return { P, material: mat, t, ribScale: A.ribScale, vent: A.vent, pass: A.pass, check: s, layout: L, flat, preview, fit, massG, warnings, tries: A.tries, seconds: (Date.now() - t0) / 1000,
@@ -824,7 +987,7 @@
   }
   function templateSVG(D, note) {
     const c = Math.cos(D.fit.a * DEG), s = Math.sin(D.fit.a * DEG), m = 12, tr = ([u, v]) => [c * u - s * v - D.fit.x0 + m, D.fit.h - (s * u + c * v - D.fit.y0) + m];
-    const W = D.fit.w + 2 * m, Hh = D.fit.h + 2 * m + 26, d = contours(D.layout).map(([a, b]) => { const p = tr(a), q = tr(b); return `M${p[0].toFixed(2)} ${p[1].toFixed(2)}L${q[0].toFixed(2)} ${q[1].toFixed(2)}`; }).join('');
+    const fm = D.layout.flatMap || ((u, v) => [u, v]), W = D.fit.w + 2 * m, Hh = D.fit.h + 2 * m + 26, d = contours(D.layout).map(([a, b]) => { const p = tr(fm(a[0], a[1])), q = tr(fm(b[0], b[1])); return `M${p[0].toFixed(2)} ${p[1].toFixed(2)}L${q[0].toFixed(2)} ${q[1].toFixed(2)}`; }).join('');
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${W.toFixed(1)}mm" height="${Hh.toFixed(1)}mm" viewBox="0 0 ${W.toFixed(1)} ${Hh.toFixed(1)}">
 <path d="${d}" fill="none" stroke="#000" stroke-width="0.3"/>
 <path d="M${m} ${(D.fit.h + 2 * m + 12).toFixed(1)}h100" stroke="#000" stroke-width="0.6"/><text x="${m}" y="${(D.fit.h + 2 * m + 20).toFixed(1)}" font-size="4" font-family="sans-serif">100 mm. Print at 100% scale and measure this line. ${note || ''}</text>
@@ -970,6 +1133,6 @@
     return new Blob([...chunks, ...central, new Uint8Array(e.buffer)], { type: 'application/zip' });
   }
 
-  const api = { MATERIALS, LOADS, DEFAULTS, tFloor, ridgeH, RIDGE, VENTS, PRINT, printMinutes, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt, bambuProject, zipDeflate, BAMBU };
+  const api = { RELIEF, develop, relieve, strainStats, warpMesh, finishSolid, MATERIALS, LOADS, DEFAULTS, tFloor, ridgeH, RIDGE, VENTS, PRINT, printMinutes, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt, bambuProject, zipDeflate, BAMBU };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ReformEngine = api;
 })(typeof self !== 'undefined' ? self : this);

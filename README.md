@@ -22,6 +22,12 @@ It is a palm-side splint, shaped the way hand therapists make them:
 - **Strength check**: bending across the wrist, and the strap pulling on the material beside each slot.
 - **Air channels** (optional, under Vents): 2 mm ridges on the skin side, 18 mm apart, run along the arm. They hold the shell off the skin so air and sweat can move along the channels and out at the ends. The shell is made 2 mm bigger to make room for them. The file is laid out ridges up, so it prints without supports. The ridges add about 10 minutes, so with channels a splint takes longer than 45 minutes.
 
+## Bends, doesn't stretch
+
+Printed plastic is hard to stretch once it is soft, so the flat part is shaped to wrap your arm mostly by bending. reFORM takes the formed shell and finds the flat shape that needs the least stretch anywhere (as-rigid-as-possible flattening on a 4 mm grid). Where the side edges would still have to stretch or squeeze more than 5%, it cuts up to six relief cuts in from the edge, each ending in a round hole so it can't tear further. A cut either closes up as the side wraps, or opens into a V where the edge needs more room than the plastic has. Cuts are only kept if the wrist still passes the strength check and the part still prints in time.
+
+On the test scan, 95% of the part needs less than 7% stretch, down from 21% with a plain unrolled pattern. The rest is where the arm curves two ways at once, such as muscle shapes along the forearm. Edge cuts can't remove that, so press those areas on while the plastic is hottest.
+
 ## Print time
 
 By default every splint is designed to print in under 45 minutes. It starts at 2 mm thick. If that is too slow it is made thinner, but never thinner than a plate as stiff as the 3.2 mm low-temperature plastic hand therapists use (1.6 mm in PLA, which is about nine times stiffer). If it is still too slow, the forearm piece is shortened 10 mm at a time, down to 100 mm. You can turn the limit off.
