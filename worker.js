@@ -89,7 +89,7 @@ The design
 
 2. Print it flat
   Open splint.3mf in Bambu Studio. Every setting the print time assumes is already in it,
-  so slice it and send it to the printer without changing anything:${D.P.material === 'pla' ? '' : `\n  (It is set up for Bambu PLA Basic: choose your ${D.material.name.split(',')[0]} filament first.)`}
+  so slice it and send it to the printer without changing anything:${D.material.filament || D.P.material === 'pla' ? '' : `\n  (It is set up for Bambu PLA Basic: choose your ${D.material.name.split(',')[0]} filament first.)`}
     Printer     ${D.print.printer}
     Filament    ${D.print.filament}
     Process     ${D.print.process}, with Top and Bottom shell layers at ${D.print.shells}

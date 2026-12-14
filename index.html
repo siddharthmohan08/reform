@@ -337,7 +337,7 @@ const S = {
 };
 
 /* ---------------- worker ---------------- */
-const VER = '9'; /* bump when engine.js or worker.js change, so browsers fetch the new copies */
+const VER = '10'; /* bump when engine.js or worker.js change, so browsers fetch the new copies */
 let W = null; const queue = [];
 function startWorker() {
   if (location.protocol !== 'file:') {
@@ -628,7 +628,7 @@ function minimap(d) {
 function guide(d) {
   const m = d.material, mid = Math.round((m.formC[0] + m.formC[1]) / 2);
   $('guide').innerHTML = [
-    /^PLA/.test(m.name) ? `Open the <b>3MF</b> in Bambu Studio and print it as it is: the settings are already in it.` : `Print it flat in <b>${esc(m.name.split(',')[0])}</b>: open the 3MF and choose your ${esc(m.name.split(',')[0])} filament first.`,
+    /^(PLA|PETG)/.test(m.name) ? `Open the <b>3MF</b> in Bambu Studio and print it as it is: the settings are already in it.` : `Print it flat in <b>${esc(m.name.split(',')[0])}</b>: open the 3MF and choose your ${esc(m.name.split(',')[0])} filament first.`,
     `Heat water to <b>${m.formC[0]}–${m.formC[1]} °C</b>, aiming for ${mid}.`,
     `Soften it for 30–60 s. Check it's only warm, then lay it ${d.ridges ? 'ridges' : 'smooth side'} up on a towel.`,
     `Rest your arm on it${d.thumbMode === 'none' ? '' : d.thumbMode === 'hole' ? ', thumb through the hole' : ', thumb in the cutout'}. Wrap the sides up and hold for 90 s.`,
