@@ -20,6 +20,7 @@ It is a palm-side splint, shaped the way hand therapists make them:
 - **Four straps**: two on the forearm, one just above the wrist, and one across the back of the hand that holds the hand down on the palm piece.
 - **One solid piece**, with no part narrower than 8 mm. Each strap slot keeps 9 mm of material between it and the edge.
 - **Strength check**: bending across the wrist, and the strap pulling on the material beside each slot.
+- **Air channels** (optional, under Vents): 2 mm ridges on the skin side, 18 mm apart, run along the arm. They hold the shell off the skin so air and sweat can move along the channels and out at the ends. The shell is made 2 mm bigger to make room for them. The file is laid out ridges up, so it prints without supports. The ridges add about 10 minutes, so with channels a splint takes longer than 45 minutes.
 
 ## Print time
 

@@ -29,20 +29,32 @@
   const tFloor = mat => { const t = 3.2 * Math.cbrt(350 / mat.E); return Math.max(1.6, 0.2 + 0.28 * Math.ceil((t - 0.2) / 0.28 - 1e-6)); };
   const DEFAULTS = {
     side: 'right', material: 'pla', activity: 'daily', fos: 2, gap: 1.5, swelling: 0,
-    forearm: 140, palm: null, dorsal: null, cover: 0.7, coverEnd: 0.4, coverHand: 0.5, minWidth: 8, opening: 'dorsal', vent: 'solid', thumb: 'cutout',
+    forearm: 140, palm: null, dorsal: null, cover: 0.7, coverEnd: 0.4, coverHand: 0.5, minWidth: 8, opening: 'dorsal', vent: 'solid', thumb: 'cutout', ridge: 2, ridgeGap: 18,
     tMin: 2, tMax: 4.5, bed: 256, maxBend: 2.5, printLimit: 45
   };
   /* vent patterns: spacing of the openings and the width of the ribs between them, mm */
-  const VENTS = { holes: { cell: 24, rib: 11 }, solid: { cell: 0, rib: 0 } };
+  const VENTS = { holes: { cell: 24, rib: 11 }, channels: { cell: 0, rib: 0, ridges: true }, solid: { cell: 0, rib: 0 } };
+  /* channels: ridges on the skin side, running along the arm, hold the shell off the skin so air and sweat can move
+     along the channels between them and out at the ends. Height of a ridge where the splint sits, in mm. */
+  const ridgeH = P => (VENTS[P.vent] && VENTS[P.vent].ridges ? (P.ridge || 2) : 0);
+  /* cross-section of a ridge: half-width from its centre (mm) and height as a share of the full ridge height.
+     Rounded on top so it presses less into the skin. */
+  const RIDGE = [[-1.2, 0], [-1.2, 0.35], [-1, 0.7], [-0.6, 0.94], [-0.25, 1], [0.25, 1], [0.6, 0.94], [1, 0.7], [1.2, 0.35], [1.2, 0]];
   const VENT_ALIAS = { organic: 'holes', open: 'holes', large: 'holes', small: 'holes' };
   /* Print time on a Bambu Lab X1 Carbon with a 0.4 mm nozzle and Bambu PLA Basic, using the
      "0.28mm Extra Draft @BBL X1C" process with 6 top and 6 bottom shell layers, so the part prints solid.
-     Fitted to 27 slices in Bambu Studio of splints from 1.6 to 2.5 mm thick and 23 to 92 g: solid ones to within about a minute, ones with holes to within 2.2. */
+     Fitted to 27 slices in Bambu Studio of splints from 1.6 to 2.5 mm thick and 23 to 92 g: solid ones to within about a minute, ones with holes to within 2.2.
+     Channel ridges (kr) fitted to 6 more slices, to within half a minute. */
   const PRINT = { printer: 'Bambu Lab X1 Carbon, 0.4 mm nozzle', machine: 'Bambu Lab X1 Carbon', nozzle: '0.4 mm', process: '0.28mm Extra Draft @BBL X1C', shells: 6, filament: 'Bambu PLA Basic',
-    layer0: 0.2, layer: 0.28, k: [2.049, 4.83, 6.481, 11.432, 0.819] };
+    layer0: 0.2, layer: 0.28, k: [2.049, 4.83, 6.481, 11.432, 0.819], kr: [4.347, 3.407] };
   function printMinutes(L, t) {
     const k = PRINT.k, n = 1 + Math.round((t - PRINT.layer0) / PRINT.layer);
-    return k[0] + k[1] * L.area / 1e4 + k[2] * L.area * t / 1e4 + k[3] * L.perim * n / 1e4 + k[4] * L.loops * n / 100;
+    let m = k[0] + k[1] * L.area / 1e4 + k[2] * L.area * t / 1e4 + k[3] * L.perim * n / 1e4 + k[4] * L.loops * n / 100;
+    if (L.ridges && L.ridges.length) { /* each ridge: a loop of walls round it on every one of its layers */
+      const nr = Math.max(1, Math.round(L.rh / PRINT.layer)), len = L.ridges.reduce((a, r) => a + r.v1 - r.v0, 0);
+      m += PRINT.kr[0] * len * 2 * nr / 1e4 + PRINT.kr[1] * L.ridges.length * nr / 100;
+    }
+    return m;
   }
   const NT = 120, DZ = 2;
 
@@ -419,7 +431,7 @@
      by their distance along the splint's centre line. Rings differ in length, so the outline follows the arm. */
   function buildMaps(H, P, t, zA, zB) {
     const thA = P.opening === 'ulnar' ? (H.side === 'left' ? 1 : -1) * PI / 2 + PI : 0; /* centre line, opposite the opening */
-    const off = P.gap + P.swelling + t / 2, kA = Math.max(0, Math.floor((zA - H.z0) / H.dz)), kB = Math.min(H.nr - 1, Math.ceil((zB - H.z0) / H.dz));
+    const off = P.gap + P.swelling + ridgeH(P) + t / 2, kA = Math.max(0, Math.floor((zA - H.z0) / H.dz)), kB = Math.min(H.nr - 1, Math.ceil((zB - H.z0) / H.dz));
     const M = NT * 2, rows = [];
     for (let k = kA; k <= kB; k++) {
       const z = H.z0 + k * H.dz, c = centerAt(H, z), U = new Float64Array(M + 1), Phi = new Float64Array(M + 1); let px = 0, py = 0;
@@ -486,7 +498,7 @@
     if (H.pts) for (let k = 0; k < H.pts.length; k += 3) {
       const z = H.pts[k + 2]; if (z < zA || z > th.z + 45) continue;
       const c = centerAt(H, z), x = H.pts[k] - c[0], y = H.pts[k + 1] - c[1], ang = Math.atan2(y, x); if (Math.abs(wrap(ang - th.theta)) > 75 * DEG) continue;
-      const r = Math.hypot(x, y), Ri = radiusAt(H, ang, z) + clr; if (r > Ri - 0.5 && r < Ri + t + 1.2) cross.push(ang, z);
+      const r = Math.hypot(x, y), Ri = radiusAt(H, ang, z) + clr; if (r > Ri - 0.5 && r < Ri + ridgeH(P) + t + 1.2) cross.push(ang, z);
     }
     const hasThumb = cross.length >= 16; let zc0 = 1e9, zc1 = -1e9; for (let k = 1; k < cross.length; k += 2) { zc0 = Math.min(zc0, cross[k]); zc1 = Math.max(zc1, cross[k]); }
     /* no thumb opening: the palm piece has to stop before the thumb meets it */
@@ -536,7 +548,7 @@
       for (let k = 0; k < H.pts.length && hits < 6; k += 3) {
         const z = H.pts[k + 2]; if (z < zB - 5 || z > zTop + 2) continue;
         const c = centerAt(H, z), x = H.pts[k] - c[0], y = H.pts[k + 1] - c[1], ang = Math.atan2(y, x), r = Math.hypot(x, y), Ri = radiusAt(H, ang, z) + clr;
-        if (r < Ri - 0.5 || r > Ri + t + 1.2) continue;
+        if (r < Ri - 0.5 || r > Ri + ridgeH(P) + t + 1.2) continue;
         const v = vOfZRows(maps.rows, z), u = uAtPhi(maps.rows[rowAtV(maps, v).i], ang), i = Math.floor((u - u0) / h), j = Math.floor((v - v0) / h);
         if (i >= 0 && j >= 0 && i < W && j < Ht && O[j * W + i] && !T[j * W + i]) hits++;
       }
@@ -603,7 +615,7 @@
     const dOut = edt(notM(O), W, Ht, h), rimT = dilate(T, 4.5, W, Ht, h), rimS = dilate(Sl, 6.5, W, Ht, h);
     /* openings: rounded cells between organic ribs, smaller and with heavier ribs around the wrist where bending is greatest */
     let Vh = new Uint8Array(N);
-    if (P.vent !== 'solid') {
+    if ((VENTS[VENT_ALIAS[P.vent] || P.vent] || VENTS.holes).cell) {
       const VP = VENTS[VENT_ALIAS[P.vent] || P.vent] || VENTS.holes, base = P.cell || VP.cell, R = rng(11);
       const sp = (u, v) => base * (1 - 0.28 * Math.exp(-((v / 32) ** 2))) * (1 - 0.15 * Math.exp(-(((u - ut) ** 2 + (v - vt) ** 2) / 900)));
       const seeds = poisson(u0, v0, u0 + W * h, v0 + Ht * h, sp, R), cs = 10, gw = Math.ceil(W * h / cs) + 1, gh = Math.ceil(Ht * h / cs) + 1, G = Array.from({ length: gw * gh }, () => []);
@@ -630,6 +642,19 @@
       for (let i = 0; i < N; i++) if (lab[i] !== bestL) Sd[i] = 0;
     }
     const dIn = edt(notM(Sd), W, Ht, h), dO = edt(Sd, W, Ht, h), sd = new Float32Array(N);
+    /* ridges: lines along the arm, a fixed distance apart around it, kept 4.5 mm in from every edge, slot and
+       opening, so each channel between them is open at the ends of the splint */
+    const rh = ridgeH(P), ridges = [];
+    if (rh) {
+      const gap = P.ridgeGap || 12, edge = 4.5, minLen = 16;
+      for (let u = -gap / 2 - gap * Math.floor((-u0) / gap); u < u0 + W * h; u += gap) {
+        const i = Math.floor((u - u0) / h); if (i < 0 || i >= W) continue; let start = null;
+        for (let j = 0; j <= Ht; j++) {
+          const ok = j < Ht && Sd[j * W + i] && dIn[j * W + i] >= edge;
+          if (ok && start == null) start = j; else if (!ok && start != null) { const a = Vv(start), b = Vv(j - 1); if (b - a >= minLen) ridges.push({ u, v0: a, v1: b }); start = null; }
+        }
+      }
+    }
     for (let i = 0; i < N; i++) sd[i] = Sd[i] ? dIn[i] - h / 2 : -(dO[i] - h / 2);
     let area = 0; for (let i = 0; i < N; i++) area += Sd[i]; area *= h * h;
     /* what a slicer spends its time on: the outline and every opening is a loop of walls on every layer */
@@ -638,12 +663,12 @@
     let loops = 0; { const seen = new Uint8Array(N); for (let s0 = 0; s0 < N; s0++) { if (Sd[s0] || seen[s0]) continue; loops++; const st = [s0]; seen[s0] = 1;
       while (st.length) { const q = st.pop(), x = q % W, y = (q - x) / W; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= Ht) continue; const r = yy * W + xx; if (!Sd[r] && !seen[r]) { seen[r] = 1; st.push(r); } } } } }
     let outlineArea = 0; for (let i = 0; i < N; i++) outlineArea += O[i] && !T[i] ? 1 : 0; outlineArea *= h * h;
-    return { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, sd, maps, area, openFrac: 1 - area / outlineArea, perim, loops, slots, thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt };
+    return { h, W, Ht, u0, v0, palm, dorsal: zDors, solid: Sd, sd, maps, area, openFrac: 1 - area / outlineArea, perim, loops, slots, ridges, rh, thumb: { u: ut, v: vt, au, av: (vHi - vLo) / 2, notch, mode }, zA, zB, warnings, halfAt };
   }
 
   /* Bending check across the wrist: the formed cross-section, with its openings, against the wrist moment. */
   function strength(H, P, L, t) {
-    const mat = MATERIALS[P.material], M = LOADS[P.activity], allow = mat.strength * mat.knock, off = P.gap + P.swelling + t / 2;
+    const mat = MATERIALS[P.material], M = LOADS[P.activity], allow = mat.strength * mat.knock, rh = ridgeH(P), off = P.gap + P.swelling + rh + t / 2;
     let worst = null;
     for (let z = Math.max(L.zA, -18); z <= Math.min(L.zB, 14); z += H.dz) {
       const v = vOfZRows(L.maps.rows, z), jr = Math.floor((v - L.v0) / L.h); if (jr < 0 || jr >= L.Ht) continue;
@@ -655,6 +680,8 @@
         const ph = (row.Phi[k] + row.Phi[k + 1]) / 2, R = radiusAt(H, ph, z) + off;
         pts.push({ x: c[0] + R * Math.cos(ph), y: c[1] + R * Math.sin(ph), A: f * t * (ub - ua) });
       }
+      if (rh) { const ar = 2.4 * rh * 0.75; for (const r of L.ridges) if (v >= r.v0 && v <= r.v1) {
+        const ph = phiAtU(row, r.u), R = radiusAt(H, ph, z) + off - t / 2 - rh / 2; pts.push({ x: c[0] + R * Math.cos(ph), y: c[1] + R * Math.sin(ph), A: ar }); } }
       const A = pts.reduce((s, p) => s + p.A, 0); if (A < 1) continue;
       const xb = pts.reduce((s, p) => s + p.A * p.x, 0) / A, yb = pts.reduce((s, p) => s + p.A * p.y, 0) / A;
       let Iy = 0, Ix = 0, cxm = 0, cym = 0; for (const p of pts) { Iy += p.A * (p.x - xb) ** 2; Ix += p.A * (p.y - yb) ** 2; cxm = Math.max(cxm, Math.abs(p.x - xb)); cym = Math.max(cym, Math.abs(p.y - yb)); }
@@ -707,8 +734,23 @@
         const eOut = es[(k + 3) % 4](); p.push(eOut); face(p); wall(eOut, p[0]);
       }
     }
+    if (L.ridges && L.rh) for (const r of L.ridges) addRidge(pos, idx, r, L.rh, Math.max(1, hm * 2));
     return { pos: new Float32Array(pos), idx: new Uint32Array(idx) };
   }
+  /* one ridge: its cross-section swept along v, lower over its last 6 mm at each end, with end caps */
+  function addRidge(P3, I, r, rh, step) {
+    const n = Math.max(2, Math.ceil((r.v1 - r.v0) / step)), K = RIDGE.length, base = P3.length / 3, i0 = I.length;
+    for (let j = 0; j <= n; j++) {
+      const v = r.v0 + (r.v1 - r.v0) * j / n, e = Math.min(v - r.v0, r.v1 - v), f = 0.35 + 0.65 * smooth(0, 6, e);
+      for (const [du, q] of RIDGE) P3.push(r.u + du, v, -rh * q * f);
+    }
+    for (let j = 0; j < n; j++) for (let k = 0; k < K - 1; k++) { const a = base + j * K + k, b = a + K; I.push(a, a + 1, b + 1, a, b + 1, b); }
+    for (let k = 1; k < K - 1; k++) { I.push(base, base + k + 1, base + k); const e = base + n * K; I.push(e, e + k, e + k + 1); }
+    { const a = base + K - 1, b = base; for (let j = 0; j < n; j++) I.push(a + j * K, b + j * K, b + (j + 1) * K, a + j * K, b + (j + 1) * K, a + (j + 1) * K); }
+    for (let k = i0; k < I.length; k += 3) { const x = I[k + 1]; I[k + 1] = I[k + 2]; I[k + 2] = x; } /* faces outward */
+  }
+  /* area of a ridge's cross-section per mm of height */
+  function ridgeArea() { let a = 0; for (let k = 0; k < RIDGE.length; k++) { const [x0, y0] = RIDGE[k], [x1, y1] = RIDGE[(k + 1) % RIDGE.length]; a += x0 * y1 - x1 * y0; } return Math.abs(a) / 2; }
   /* outline paths of the flat part for a 1:1 paper template */
   function contours(L) {
     const { h, W, Ht, u0, v0, sd } = L, segs = [];
@@ -739,30 +781,34 @@
     const attempt = P => {
       const tries = []; let ribScale = 1, L = null, pick = null;
       for (let round = 0; round < 4 && !pick; round++) {
-        const vent = round === 3 ? 'solid' : P.vent; L = layout(H, Object.assign({}, P, { vent }), 3, ribScale);
+        const vent = round === 3 && P.vent === 'holes' ? 'solid' : P.vent; L = layout(H, Object.assign({}, P, { vent }), 3, ribScale);
         for (let t = P.tMin; t <= P.tMax + 1e-6; t += 0.25) { const s = strength(H, P, L, t); tries.push({ t, ribScale, vent, fos: s.fos }); if (s.fos >= P.fos && s.bend <= P.maxBend) { pick = { t, vent }; break; } }
-        if (!pick && P.vent !== 'solid') ribScale *= 1.35;
+        if (!pick && P.vent === 'holes') ribScale *= 1.35;
       }
-      const pass = !!pick; if (!pick) pick = { t: P.tMax, vent: 'solid' };
+      const pass = !!pick; if (!pick) pick = { t: P.tMax, vent: P.vent === 'holes' ? 'solid' : P.vent };
       L = layout(H, Object.assign({}, P, { vent: pick.vent }), pick.t, ribScale);
       const s = strength(H, P, L, pick.t);
       return { P, L, t: pick.t, vent: pick.vent, ribScale, s, pass: pass && s.fos >= P.fos, tries, mins: printMinutes(L, pick.t) };
     };
     /* keep to the print time limit: shorten the forearm piece, 10 mm at a time, until it fits (1 minute kept spare) */
-    let A = attempt(P0); const want = P0.printLimit ? P0.printLimit - (P0.vent === 'solid' ? 1.5 : 3) : Infinity, asked = P0.forearm, tAsked = P0.tMin;
-    let thinned = false;
+    let A = attempt(P0); const want = P0.printLimit ? P0.printLimit - (P0.vent === 'holes' ? 3 : 1.5) : Infinity, asked = P0.forearm, tAsked = P0.tMin;
+    let thinned = false, shortest = null;
     if (A.mins > want && floor < P0.tMin) { /* first: thinner, down to the stiffness of a clinic splint */
       const B = attempt(Object.assign({}, P0, { tMin: floor })); if (B.pass || !A.pass) { A = B; thinned = true; }
     }
     if (A.mins > want) { /* then shorter, not below 100 mm; if even that is too slow, keep the length that was asked for */
       const first = A, Pt = Object.assign({}, P0, { tMin: thinned ? floor : P0.tMin });
-      for (let f = asked - 10; f >= 100; f -= 10) { const B = attempt(Object.assign({}, Pt, { forearm: f })); if (B.mins <= want && (B.pass || !first.pass)) { A = B; break; } }
+      for (let f = asked - 10; f >= 100; f -= 10) { const B = attempt(Object.assign({}, Pt, { forearm: f })); shortest = B; if (B.mins <= want && (B.pass || !first.pass)) { A = B; break; } }
     }
     const { P, L, t, s } = A, flat = flatMesh(L, t, 0.6), preview = flatMesh(L, t, 1.4), fit = bedFit(L, P.bed);
-    const massG = L.area * t * mat.rho, warnings = H.warnings.concat(L.warnings);
+    const ridgeVol = L.rh ? L.ridges.reduce((a, r) => a + r.v1 - r.v0 - 4, 0) * ridgeArea() * L.rh : 0;
+    const massG = (L.area * t + ridgeVol) * mat.rho, warnings = H.warnings.concat(L.warnings);
     if (A.t < tAsked - 1e-6) warnings.push(`To print in ${P0.printLimit} minutes the part is ${A.t.toFixed(1)} mm thick instead of ${tAsked.toFixed(1)} mm. In ${mat.name.split(',')[0]} that is still as stiff as the 3.2 mm plastic hand therapists use. Turn off the time limit for ${tAsked.toFixed(1)} mm.`);
     if (P.forearm < asked) warnings.push(`To print in ${P0.printLimit} minutes the forearm piece is ${P.forearm} mm instead of ${asked} mm. Turn off the time limit to keep it longer.`);
-    if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
+    if (A.mins > want && L.rh) {
+      const add = A.mins - printMinutes({ area: L.area, perim: L.perim, loops: L.loops }, t);
+      warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit. The air channels add about ${Math.round(add)} of those minutes.${shortest && shortest.P.forearm < P.forearm ? ` With the forearm piece at ${shortest.P.forearm} mm it would take about ${Math.round(shortest.mins)}.` : ''} Choose no vents to print in under ${P0.printLimit} minutes, or turn off the time limit to keep the channels.`);
+    } else if (A.mins > want) warnings.push(`This splint takes about ${Math.round(A.mins)} minutes to print, more than the ${P0.printLimit} minute limit, even with the forearm piece at 100 mm. A shorter forearm piece or less wrap would help.`);
     if (!fit.fits) warnings.push(`The flat part is ${fit.w.toFixed(0)} by ${fit.h.toFixed(0)} mm, which does not fit a ${P.bed} mm bed. Shorten the forearm piece or use a larger printer.`);
     if (!mat.onSkin) warnings.push(`${mat.name} softens at ${mat.formC[0]} to ${mat.formC[1]} °C, which is too hot to form against skin. Form it over a thick barrier, or choose PLA.`);
     return { P, material: mat, t, ribScale: A.ribScale, vent: A.vent, pass: A.pass, check: s, layout: L, flat, preview, fit, massG, warnings, tries: A.tries, seconds: (Date.now() - t0) / 1000,
@@ -770,8 +816,8 @@
   }
   /* flat part as printed: turned to fit the bed and moved to the origin */
   function printMesh(D) {
-    const c = Math.cos(D.fit.a * DEG), s = Math.sin(D.fit.a * DEG), p = D.flat.pos, out = new Float32Array(p.length);
-    for (let i = 0; i < p.length; i += 3) { const u = p[i], v = p[i + 1]; out[i] = c * u - s * v - D.fit.x0; out[i + 1] = s * u + c * v - D.fit.y0; out[i + 2] = p[i + 2]; }
+    const c = Math.cos(D.fit.a * DEG), s = Math.sin(D.fit.a * DEG), p = D.flat.pos, out = new Float32Array(p.length), up = !!D.layout.rh;
+    for (let i = 0; i < p.length; i += 3) { const u = p[i], v = p[i + 1], x = c * u - s * v - D.fit.x0; out[i] = up ? D.fit.w - x : x; out[i + 1] = s * u + c * v - D.fit.y0; out[i + 2] = up ? D.t - p[i + 2] : p[i + 2]; }
     return { pos: out, idx: D.flat.idx };
   }
   function templateSVG(D, note) {
@@ -824,6 +870,6 @@
     return new Blob([...chunks, ...central, new Uint8Array(e.buffer)], { type: 'application/zip' });
   }
 
-  const api = { MATERIALS, LOADS, DEFAULTS, tFloor, VENTS, PRINT, printMinutes, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt };
+  const api = { MATERIALS, LOADS, DEFAULTS, tFloor, ridgeH, RIDGE, VENTS, PRINT, printMinutes, parseScan, demoScan, fitScan, scanInFrame, armSurface, radiusAt, centerAt, design, layout, strength, formedAt, buildMaps, rowAtV, vOfZRows, flatMesh, printMesh, templateSVG, contours, toSTL, zip, crc32, edt };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.ReformEngine = api;
 })(typeof self !== 'undefined' ? self : this);

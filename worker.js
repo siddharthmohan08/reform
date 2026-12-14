@@ -38,7 +38,7 @@
     }
     /* outline on the print bed, for the minimap */
     const c = Math.cos(D.fit.a * PI / 180), s = Math.sin(D.fit.a * PI / 180), segs = E.contours(D.layout);
-    let path = ''; for (const [p, q] of segs) { const tr = ([u, v]) => [c * u - s * v - D.fit.x0, s * u + c * v - D.fit.y0], a = tr(p), b = tr(q); path += `M${a[0].toFixed(1)} ${a[1].toFixed(1)}L${b[0].toFixed(1)} ${b[1].toFixed(1)}`; }
+    let path = ''; for (const [p, q] of segs) { const tr = ([u, v]) => { const x = c * u - s * v - D.fit.x0; return [D.layout.rh ? D.fit.w - x : x, s * u + c * v - D.fit.y0]; }, a = tr(p), b = tr(q); path += `M${a[0].toFixed(1)} ${a[1].toFixed(1)}L${b[0].toFixed(1)} ${b[1].toFixed(1)}`; }
     /* the formed inner face sampled on a 2 mm grid of the flat part, with its outward normal: the wrap animation
        presses the sheet on from the centre line outward along these */
     let vLo = 1e9, vHi = -1e9; for (let i = 0; i < n; i++) { const v = pv.pos[i * 3 + 1]; if (v < vLo) vLo = v; if (v > vHi) vHi = v; }
@@ -49,11 +49,11 @@
       const u = tu0 + i * dg, v = tv0 + j * dg, f0 = E.formedAt(H, maps, u, v, 0), f1 = E.formedAt(H, maps, u, v, 1), k = (j * nu + i) * 3;
       for (let c = 0; c < 3; c++) { tab[k + c] = f0[c]; tabN[k + c] = f1[c] - f0[c]; }
     }
-    const surf = { rad: Float32Array.from(H.rad), nr: H.nr, nt: H.nt, z0: H.z0, dz: H.dz, cx: Float32Array.from(H.cx), cy: Float32Array.from(H.cy), clear: D.P.gap + D.P.swelling };
+    const surf = { rad: Float32Array.from(H.rad), nr: H.nr, nt: H.nt, z0: H.z0, dz: H.dz, cx: Float32Array.from(H.cx), cy: Float32Array.from(H.cy), clear: D.P.gap + D.P.swelling + (D.layout.rh || 0) };
     const m = D.material;
     return {
       pass: D.pass, t: D.t, tMin: D.P.tMin, tMax: D.P.tMax, activity: D.P.activity, massG: D.massG, fitA: { a: D.fit.a, x0: D.fit.x0, y0: D.fit.y0 }, fos: D.check.fos, bend: D.check.bend, atZ: D.check.z, size: D.size, fits: D.fit.fits, bed: D.P.bed,
-      openFrac: D.openFrac, vent: D.vent, ribScale: D.ribScale, warnings: D.warnings, seconds: D.seconds, slots: D.layout.slots.length, notch: D.layout.thumb.notch,
+      openFrac: D.openFrac, vent: D.vent, ridges: D.layout.rh ? D.layout.ridges.length : 0, ribScale: D.ribScale, warnings: D.warnings, seconds: D.seconds, slots: D.layout.slots.length, notch: D.layout.thumb.notch,
       material: { name: m.name, formC: m.formC, onSkin: m.onSkin, rho: m.rho }, volume: D.layout.area * D.t, printMin: D.printMin, print: { printer: D.print.printer, machine: D.print.machine, nozzle: D.print.nozzle, process: D.print.process, shells: D.print.shells, filament: D.print.filament }, printLimit: D.P.printLimit, forearm: D.P.forearm, forearmAsked: D.forearmAsked, palm: D.layout.palm, dorsal: D.layout.dorsal, handStrap: D.layout.slots.some(q => q.strap === 'hand'),
       mesh: { pos: pv.pos, idx: pv.idx, formed, wrap, radius, thA, x0, zLo: D.layout.zA, zHi: D.layout.zB, umax, table: { tab, tabN, u0: tu0, v0: tv0, nu, nv, d: dg }, surf }, path, thumbMode: D.layout.thumb.mode
     };
@@ -72,7 +72,8 @@ Files
 The design
   Material        ${m.name}
   Thickness       ${D.t.toFixed(2)} mm
-  Mass            ${D.massG.toFixed(0)} g
+  Mass            ${D.massG.toFixed(0)} g${D.layout.rh ? `
+  Air channels    ${D.layout.ridges.length} ridges ${D.layout.rh} mm tall on the side against your skin, ${D.P.ridgeGap || 18} mm apart` : ''}
   Print time      about ${Math.round(D.printMin)} min (${D.print.printer})
   Palm piece      ${D.layout.palm} mm past the wrist${P.palm == null ? (st.H.tips ? ' (45% of your hand length, short of the crease where the knuckles bend)' : ' (the scan does not reach the fingertips; check it ends before your knuckle crease)') : ''}
   Forearm piece   ${P.forearm} mm${P.forearm < D.forearmAsked ? ` (shortened from ${D.forearmAsked} mm to keep to the ${P.printLimit} minute limit)` : ''}
@@ -95,7 +96,8 @@ The design
     Supports    off
   Other printers: 0.28 mm layers, 2 walls, ${D.print.shells} top and ${D.print.shells} bottom layers, no supports.
   Bambu Studio's estimate leaves out the printer's warm-up and bed levelling, a few minutes more.
-  Print it in the colour you like: it will be the outside of the splint.
+  Print it in the colour you like: it will be the outside of the splint.${D.layout.rh ? `
+  The file is laid out with the ridges facing up, so it needs no supports. Don't flip it.` : ''}
 
 3. Form it
   You need a helper, a thermometer, tongs, a towel, and a thin cotton sleeve or sock for your arm.
@@ -104,7 +106,7 @@ The design
   - Put on the cotton sleeve.
   - Lower the part into the water for 30-60 seconds, until it bends easily.
   - Lift it out with tongs, let it drip, and check it is only warm, not hot, against the inside of your forearm.
-  - Lay it on the towel, smooth side up. Rest your forearm and palm on it${D.layout.thumb.mode === 'none' ? ',' : D.layout.thumb.mode === 'hole' ? ' with the thumb through the hole,' : ' with the thumb in the cutout,'}
+  - Lay it on the towel, ${D.layout.rh ? 'ridges up' : 'smooth side up'}. Rest your forearm and palm on it${D.layout.thumb.mode === 'none' ? ',' : D.layout.thumb.mode === 'hole' ? ' with the thumb through the hole,' : ' with the thumb in the cutout,'}
     in the same pose as the scan.
   - Your helper wraps the sides up around your arm and holds them gently for 60-90 seconds while it cools.
   - If it goes wrong, reheat it and try again.
