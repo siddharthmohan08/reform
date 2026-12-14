@@ -65,7 +65,8 @@
 ${'='.repeat(34)}
 
 Files
-  splint-flat.stl       the flat part, laid out to fit a ${P.bed} mm bed
+  splint.3mf            Bambu Studio project: the flat part with every print setting, ready to slice
+  splint-flat.stl       the flat part on its own, for other slicers
   paper-template.svg    the same outline at 1:1, to cut from paper and check the fit first
   design.json           every setting used
 
@@ -87,14 +88,16 @@ The design
   The edges should leave a gap over the ${P.opening === 'dorsal' ? 'back of the hand and forearm' : 'little-finger side'} for the straps.
 
 2. Print it flat
-  The print time above is for this setup in Bambu Studio:
+  Open splint.3mf in Bambu Studio. Every setting the print time assumes is already in it,
+  so slice it and send it to the printer without changing anything:${D.P.material === 'pla' ? '' : `\n  (It is set up for Bambu PLA Basic: choose your ${D.material.name.split(',')[0]} filament first.)`}
     Printer     ${D.print.printer}
     Filament    ${D.print.filament}
-    Process     ${D.print.process}
-    Change      Strength > Top shell layers ${D.print.shells}, Bottom shell layers ${D.print.shells}
+    Process     ${D.print.process}, with Top and Bottom shell layers at ${D.print.shells}
                 (so the whole part prints solid, with no sparse infill)
     Supports    off
-  Other printers: 0.28 mm layers, 2 walls, ${D.print.shells} top and ${D.print.shells} bottom layers, no supports.
+    Plate       Textured PEI. If yours is different, pick it in the plate menu: that only changes the bed temperature.
+  Other Bambu printers: choose yours when Bambu Studio asks, and keep the process settings.
+  Other printers: use splint-flat.stl with 0.28 mm layers, 2 walls, ${D.print.shells} top and ${D.print.shells} bottom layers, no supports.
   Bambu Studio's estimate leaves out the printer's warm-up and bed levelling, a few minutes more.
   Print it in the colour you like: it will be the outside of the splint.${D.layout.rh ? `
   The file is laid out with the ridges facing up, so it needs no supports. Don't flip it.` : ''}
@@ -149,8 +152,13 @@ Safety
       } else if (type === 'export') {
         const D = st.D, stl = E.toSTL(E.printMesh(D), 'reFORM wrist splint, flat'), svg = E.templateSVG(D, `reFORM ${st.H.side} wrist splint`);
         const json = JSON.stringify({ app: 'reFORM', fit: st.fit, params: D.P, result: { thickness: D.t, massG: +D.massG.toFixed(1), fos: +D.check.fos.toFixed(2), wristCirc: +st.H.wristCirc.toFixed(1) } }, null, 2);
-        const zip = E.zip([{ name: 'splint-flat.stl', data: stl }, { name: 'paper-template.svg', data: svg }, { name: 'README.txt', data: readme(D) }, { name: 'design.json', data: json }]);
-        post({ id, type: 'export', zip, stl, svg, side: st.H.side });
+        (async () => { /* the Bambu Studio project carries every print setting; deflate keeps the files small */
+          try {
+            const tmf = await E.zipDeflate(E.bambuProject(D, `reFORM ${st.H.side} wrist splint`));
+            const zip = new Blob([await E.zipDeflate([{ name: 'splint.3mf', data: tmf, store: true }, { name: 'splint-flat.stl', data: stl }, { name: 'paper-template.svg', data: svg }, { name: 'README.txt', data: readme(D) }, { name: 'design.json', data: json }])], { type: 'application/zip' });
+            post({ id, type: 'export', zip, stl, svg, tmf, side: st.H.side });
+          } catch (e) { post({ id, type: 'error', message: e.message || String(e) }); }
+        })();
       }
     } catch (e) { post({ id, type: 'error', message: e.message || String(e) }); }
   }
